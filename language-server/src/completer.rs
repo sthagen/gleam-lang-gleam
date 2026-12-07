@@ -22,6 +22,7 @@ use gleam_core::{
     },
     build::{Module, Origin},
     parse::{LiteralFloatValue, parse_int_value},
+    parse::{Token, lexer::make_tokenizer},
     type_::{
         self, Deprecation, FieldMap, ModuleInterface, PRELUDE_MODULE_NAME, PreludeType,
         RecordAccessor, Type, TypeConstructor, ValueConstructorVariant, collapse_links,
@@ -488,6 +489,59 @@ impl<'a, IO> Completer<'a, IO> {
             // The newline character is not included as well.
             c.is_ascii_alphanumeric() || c == '_' || c == ' ' || c == '\t'
         })
+    }
+
+    // Checks if the line being edited is an attribute line and provides completions if it is.
+    pub fn attribute_completions(&'a self) -> Option<Result<Option<Vec<CompletionItem>>>> {
+        let cursor_offset = self.src_line_numbers.byte_index(*self.cursor_position);
+
+        let start_of_line = self.src_line_numbers.byte_index(Position {
+            line: self.cursor_position.line,
+            character: 0,
+        });
+        let src = self
+            .src
+            .get(start_of_line as usize..cursor_offset as usize)?;
+        let text = src.trim_start();
+
+        let prefix = text.strip_prefix('@')?;
+
+        if !prefix.chars().all(|c| c.is_ascii_alphabetic() || c == '_') {
+            return None;
+        }
+
+        // Check if cursor is inside a function definition, no suggestions should
+        // be provided in that case.
+        // Attributes are only suggested outside brace-delimited blocks.
+        let before_cursor = self.src.get(..cursor_offset as usize)?;
+        let mut brace_depth = 0u32;
+
+        for (_, token, _) in make_tokenizer(before_cursor).flatten() {
+            match token {
+                Token::LeftBrace => brace_depth += 1,
+                Token::RightBrace => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+
+        if brace_depth > 0 {
+            return Some(Ok(Some(vec![])));
+        }
+
+        let surroundings =
+            self.get_phrase_surrounding_for_completion(&|c| c.is_ascii_alphanumeric() || c == '_');
+
+        let mut suggestions = vec![];
+
+        for name in ["deprecated", "external", "internal"] {
+            if name.starts_with(prefix) {
+                let item = self.keyword_completion(name, &surroundings);
+
+                suggestions.push(item);
+            }
+        }
+
+        Some(Ok(Some(suggestions)))
     }
 
     /// Checks if the line being edited is an import line and provides completions if it is.

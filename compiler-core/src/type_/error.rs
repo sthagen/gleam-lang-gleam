@@ -20,6 +20,7 @@ use num_bigint::BigInt;
 use pretty_assertions::assert_eq;
 use src_span::SrcSpan;
 use std::sync::Arc;
+use vec1::Vec1;
 
 /// Errors and warnings discovered when compiling a module.
 ///
@@ -169,7 +170,7 @@ pub enum Error {
         variables: Vec<EcoString>,
         /// If there's a discarded variable with the same name in the same scope
         /// this will contain its location.
-        discarded_location: Option<SrcSpan>,
+        discarded_locations: Option<Vec1<SrcSpan>>,
         type_with_name_in_scope: bool,
         /// Filled with the name of imported modules when the module has public value
         /// with the same name as this variable
@@ -244,7 +245,7 @@ pub enum Error {
         reason: UnsafeRecordUpdateReason,
     },
 
-    UnnecessarySpreadOperator {
+    RecordUpdateWithoutChanges {
         location: SrcSpan,
         arity: usize,
     },
@@ -710,6 +711,28 @@ pub enum Error {
     RecordUpdateVariantWithNoFields {
         location: SrcSpan,
     },
+
+    /// Redundantly prepending a list:
+    ///
+    /// ```gleam
+    /// const wibble = [1, 2]
+    ///
+    /// const wobble = [..wibble]
+    ///              // ^^^^^^^^ This prepending is redundant!
+    /// ```
+    ///
+    ListPrependWithoutElements {
+        location: SrcSpan,
+        /// We hold onto the location of the tail expression for the code action.
+        ///
+        /// ```gleam
+        /// const wibble = [..wobble]
+        ///                   ^^^^^^ here
+        /// ```
+        ///
+        tail_location: SrcSpan,
+    },
+
     /// When a constant contains a todo.
     /// Unlike todo _expressions_, todo constants are a compile time error: we
     /// want the developer to take care of them before they can run their code.
@@ -1258,6 +1281,24 @@ pub enum Warning {
     EmptyStringBitArraySegment {
         location: SrcSpan,
     },
+    /// This happens when there's an explicit `Nil` pattern in a case expression
+    /// that's used like an if expression: that is, it is matching on the
+    /// literal Nil just to have something to match on and evaluate some guarded
+    /// conditions:
+    ///
+    /// ```gleam
+    /// case Nil {
+    ///   _ if wibble -> todo
+    ///   Nil if wobble -> todo
+    /// //^^^ We want to have a consistent style and only use `_` here, so the
+    /// //    warning will be raised on this pattern.
+    ///   _ -> todo
+    /// }
+    /// ```
+    ///
+    NilPatternInCaseUsedLikeAnIf {
+        location: SrcSpan,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
@@ -1400,7 +1441,7 @@ impl Error {
             | Error::UnknownRecordField { location, .. }
             | Error::IncorrectArity { location, .. }
             | Error::UnsafeRecordUpdate { location, .. }
-            | Error::UnnecessarySpreadOperator { location, .. }
+            | Error::RecordUpdateWithoutChanges { location, .. }
             | Error::IncorrectTypeArity { location, .. }
             | Error::TypeUsedAsAConstructor { location, .. }
             | Error::CouldNotUnify { location, .. }
@@ -1467,7 +1508,11 @@ impl Error {
             | Error::TodoConstant { location }
             | Error::LowercaseBoolPattern { location }
             | Error::PrivateValueUse { location, .. }
-            | Error::PrivateTypeUse { location, .. } => location.start,
+            | Error::PrivateTypeUse { location, .. }
+            | Error::ListPrependWithoutElements {
+                location,
+                tail_location: _,
+            } => location.start,
             Error::UnknownLabels { unknown, .. } => {
                 unknown.iter().map(|(_, s)| s.start).min().unwrap_or(0)
             }
@@ -1494,6 +1539,7 @@ impl Warning {
     pub(crate) fn location(&self) -> SrcSpan {
         match self {
             Warning::Todo { location, .. }
+            | Warning::NilPatternInCaseUsedLikeAnIf { location }
             | Warning::ImplicitlyDiscardedResult { location, .. }
             | Warning::UnusedLiteral { location, .. }
             | Warning::UnusedValue { location, .. }
@@ -1580,7 +1626,7 @@ pub fn convert_get_value_constructor_error(
             location,
             name,
             variables,
-            discarded_location: None,
+            discarded_locations: None,
             type_with_name_in_scope,
             possible_modules,
         },

@@ -6,7 +6,7 @@ use gleam_core::{
     build::{NullTelemetry, Target},
     error::{Error, FileIoAction, FileIoCause, FileKind, OS, ShellCommandFailureReason, parse_os},
     io::{
-        BeamCompilerIO, Command, CommandExecutor, Content, DirEntry, FileSystemReader,
+        BeamCompilerIO, Command, CommandExecutor, CompileUnit, Content, DirEntry, FileSystemReader,
         FileSystemWriter, OutputFile, ReadDir, Stdio, WrappedReader, is_native_file_extension,
     },
     manifest::Manifest,
@@ -261,7 +261,7 @@ impl BeamCompilerIO for ProjectIO {
         &self,
         out: &Utf8Path,
         lib: &Utf8Path,
-        modules: &HashSet<Utf8PathBuf>,
+        modules: &HashSet<CompileUnit>,
         stdio: Stdio,
     ) -> Result<(), Error> {
         let mut guard = self
@@ -375,6 +375,52 @@ pub fn make_executable(path: impl AsRef<Utf8Path>) -> Result<(), Error> {
 #[cfg(not(target_family = "unix"))]
 pub fn make_executable(_path: impl AsRef<Utf8Path>) -> Result<(), Error> {
     Ok(())
+}
+
+#[cfg(target_family = "unix")]
+pub fn write_private(path: &Utf8Path, text: &str) -> Result<(), Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    tracing::debug!(path=?path, "writing_private_file");
+
+    let dir_path = path.parent().ok_or_else(|| Error::FileIo {
+        action: FileIoAction::FindParent,
+        kind: FileKind::Directory,
+        path: path.to_path_buf(),
+        cause: FileIoCause::NotFound,
+    })?;
+
+    std::fs::create_dir_all(dir_path).map_err(|e| Error::FileIo {
+        action: FileIoAction::Create,
+        kind: FileKind::Directory,
+        path: dir_path.to_path_buf(),
+        cause: FileIoCause::std_io(e),
+    })?;
+
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| Error::FileIo {
+            action: FileIoAction::Create,
+            kind: FileKind::File,
+            path: path.to_path_buf(),
+            cause: FileIoCause::std_io(e),
+        })?;
+
+    f.write_all(text.as_bytes()).map_err(|e| Error::FileIo {
+        action: FileIoAction::WriteTo,
+        kind: FileKind::File,
+        path: path.to_path_buf(),
+        cause: FileIoCause::std_io(e),
+    })?;
+    Ok(())
+}
+
+#[cfg(not(target_family = "unix"))]
+pub fn write_private(path: &Utf8Path, text: &str) -> Result<(), Error> {
+    write(path, text)
 }
 
 pub fn write_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<(), Error> {
@@ -863,10 +909,10 @@ pub fn git_init(path: &Utf8Path) -> Result<(), Error> {
     };
     match ProjectIO::new().exec(command) {
         Ok(_) => Ok(()),
-        Err(err) => match err {
+        Err(error) => match error {
             Error::ShellProgramNotFound { .. } => Ok(()),
             _ => Err(Error::GitInitialization {
-                error: err.to_string(),
+                error: Box::new(error),
             }),
         },
     }
@@ -957,7 +1003,7 @@ impl<W: Write + io::Seek> ZipArchive<W> {
         Ok(())
     }
 
-    fn options(&self) -> zip::write::FileOptions<'static, ()> {
+    fn options(&self) -> zip::write::FileOptions<'static, 'static, ()> {
         zip::write::SimpleFileOptions::default()
     }
 }

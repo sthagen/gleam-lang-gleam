@@ -4,6 +4,17 @@
 import ffi
 import gleam/bit_array
 
+fn impure_value(reference: ffi.MutableReference(Bool)) {
+  ffi.set_mutable_reference(reference, True)
+  11
+}
+
+pub fn int_segment_with_size_zero_calling_an_impure_function_test() {
+  let reference = ffi.new_mutable_reference(False)
+  assert <<1, 2, 3>> == <<1, impure_value(reference):size(0), 2, 3>>
+  assert ffi.get_mutable_reference(reference)
+}
+
 pub fn utf8_emoji_equal_test() {
   let left = <<"Gleam":utf8, "👍":utf8>>
   let right = <<"Gleam":utf8, "👍":utf8>>
@@ -219,4 +230,42 @@ pub fn float_16_subnormal_rounds_ties_to_even_test() {
 pub fn zero_size_int_segment_test() {
   assert <<0:size(0), 1:size(8)>> == <<1>>
   assert bit_array.bit_size(<<0:size(0)>>) == 0
+}
+
+pub fn bits_with_unit_literal_size_test() {
+  let data = <<1, 2>>
+  let result = <<data:bits-size(2)-unit(8)>>
+  assert result == <<1, 2>>
+}
+
+pub fn bits_with_unit_variable_size_test() {
+  let data = <<1, 2>>
+  let size = 2
+  let result = <<data:bits-size(size)-unit(8)>>
+  assert result == <<1, 2>>
+}
+
+pub fn bits_with_unit_pattern_test() {
+  let data = <<1, 2>>
+  let assert <<a:size(1)-unit(8)-bits, b:size(1)-unit(8)-bits>> = data
+  assert a == <<1>>
+  assert b == <<2>>
+}
+
+// https://github.com/gleam-lang/gleam/issues/6509
+pub fn bit_array_with_negative_size_becomes_empty_test() {
+  let bits = <<1, 2, 3, 4, 5, 6>>
+  assert <<>> == <<bits:bits-size(-2)>>
+}
+
+pub fn bit_array_with_negative_size_becomes_empty_2_test() {
+  let bits = <<1, 2, 3, 4, 5, 6>>
+  let size = -2
+  assert <<>> == <<bits:bits-size(size)>>
+}
+
+pub fn bit_array_with_negative_size_becomes_empty_3_test() {
+  let bits = <<1, 2, 3, 4, 5, 6>>
+  let size = -2
+  assert <<>> == <<bits:bits-size(size * 11)>>
 }

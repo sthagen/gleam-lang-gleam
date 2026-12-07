@@ -3,7 +3,7 @@
 
 [package]
 name = "gleam-cli"
-version = "1.19.1"
+version = "1.19.2"
 authors = ["Louis Pilfold <louis@lpil.uk>"]
 edition = "2024"
 license = "Apache-2.0"
@@ -24,8 +24,6 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 # Further file system functions (i.e. copy directory)
 fs_extra = "1"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
-# HTTP client
-reqwest = { version = "^0.13", default-features = false, features = ["rustls"] }
 # System trust store loading
 rustls-native-certs = "0.8"
 # Checksums
@@ -39,7 +37,7 @@ fslock = "0"
 # Provides a way to determine if two files are the same using filesystem node ids
 same-file = "1"
 # Creation of zip files
-zip = { version = "8", features = ["deflate"], default-features = false }
+zip = { version = "9", features = ["deflate"], default-features = false }
 
 async-trait.workspace = true
 base16.workspace = true
@@ -69,9 +67,8 @@ termcolor.workspace = true
 toml.workspace = true
 tracing.workspace = true
 xxhash-rust.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
-# Setting file modification times for tests
-filetime = "0.2"
 pretty_assertions.workspace = true
 insta.workspace = true

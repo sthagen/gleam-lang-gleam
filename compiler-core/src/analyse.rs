@@ -477,7 +477,7 @@ impl<'a, A> ModuleAnalyzer<'a, A> {
             variant: ValueConstructorVariant::ModuleConstant {
                 documentation: doc.as_ref().map(|(_, doc)| doc.clone()),
                 location,
-                literal: typed_expr.clone(),
+                literal: Arc::new(typed_expr.clone()),
                 module: self.module_name.clone(),
                 name: name.clone(),
                 implementations,
@@ -613,7 +613,7 @@ impl<'a, A> ModuleAnalyzer<'a, A> {
                         name_location: location,
                         ..
                     } => {
-                        let _ = environment.discarded_names.insert(name.clone(), *location);
+                        environment.new_discarded_name(name.clone(), *location);
                     }
                 }
 
@@ -1250,7 +1250,7 @@ impl<'a, A> ModuleAnalyzer<'a, A> {
                 variants_count: constructors.len() as u16,
                 name: constructor.name.clone(),
                 arity: constructor.arguments.len() as u16,
-                field_map: field_map.clone(),
+                field_map,
                 location: constructor.location,
                 module: self.module_name.clone(),
                 variant_index: index as u16,

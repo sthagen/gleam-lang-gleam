@@ -19,14 +19,13 @@ use regex::Regex;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
     convert::{TryFrom, TryInto},
     io::{BufReader, Read},
 };
-use thiserror::Error;
 use version::{Range, Version};
 use x509_parser::prelude::FromDer;
 
@@ -307,7 +306,7 @@ pub fn repository_v2_get_versions_response(
 
     let mut decoder = GzDecoder::new(body.reader());
     let mut body = Vec::new();
-    decoder.read_to_end(&mut body)?;
+    decoder.read_to_end(&mut body).map_err(ApiError::Io)?;
 
     repository_v2_get_versions_body(&body, public_key)
 }
@@ -317,12 +316,13 @@ pub fn repository_v2_get_versions_body(
     protobuf_bytes: &Vec<u8>,
     public_key: &[u8],
 ) -> Result<HashMap<String, Vec<Version>>, ApiError> {
-    let signed = Signed::decode(protobuf_bytes.as_slice())?;
+    let signed = Signed::decode(protobuf_bytes.as_slice()).map_err(ApiError::InvalidProtobuf)?;
 
     let payload =
         verify_payload(signed, public_key).map_err(|_| ApiError::IncorrectPayloadSignature)?;
 
-    let versions = Versions::decode(payload.as_slice())?
+    let versions = Versions::decode(payload.as_slice())
+        .map_err(ApiError::InvalidProtobuf)?
         .packages
         .into_iter()
         .map(|package| {
@@ -379,7 +379,7 @@ pub fn repository_v2_get_package_response(
 
     let mut decoder = GzDecoder::new(body.reader());
     let mut body = Vec::new();
-    decoder.read_to_end(&mut body)?;
+    decoder.read_to_end(&mut body).map_err(ApiError::Io)?;
 
     repository_v2_package_parse_body(&body, public_key)
 }
@@ -389,12 +389,13 @@ pub fn repository_v2_package_parse_body(
     protobuf_bytes: &Vec<u8>,
     public_key: &[u8],
 ) -> Result<Package, ApiError> {
-    let signed = Signed::decode(protobuf_bytes.as_slice())?;
+    let signed = Signed::decode(protobuf_bytes.as_slice()).map_err(ApiError::InvalidProtobuf)?;
 
     let payload =
         verify_payload(signed, public_key).map_err(|_| ApiError::IncorrectPayloadSignature)?;
 
-    let package = proto::package::Package::decode(payload.as_slice())?;
+    let package =
+        proto::package::Package::decode(payload.as_slice()).map_err(ApiError::InvalidProtobuf)?;
     let proto::package::Package {
         name,
         repository,
@@ -735,69 +736,28 @@ pub fn api_remove_owner_response(response: http::Response<Vec<u8>>) -> Result<()
     }
 }
 
-#[derive(Error, Debug)]
+#[derive(Debug)]
 pub enum ApiError {
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-
-    #[error("The rate limit for the Hex API has been exceeded")]
+    Json(serde_json::Error),
+    Io(std::io::Error),
     RateLimited,
-
-    #[error("Invalid authentication credentials")]
     InvalidCredentials,
-
-    #[error("An unexpected response was sent by Hex: {0}: {1}")]
     UnexpectedResponse(StatusCode, String),
-
-    #[error("The given package name {0} is not valid")]
     InvalidPackageNameFormat(String),
-
-    #[error("The payload signature does not match the downloaded payload")]
     IncorrectPayloadSignature,
-
-    #[error(transparent)]
-    InvalidProtobuf(#[from] prost::DecodeError),
-
-    #[error("Unexpected version format {0}")]
+    InvalidProtobuf(prost::DecodeError),
     InvalidVersionFormat(String),
-
-    #[error("Resource was not found")]
     NotFound,
-
-    #[error("The version requirement format {0} is not valid")]
     InvalidVersionRequirementFormat(String),
-
-    #[error("The downloaded data did not have the expected checksum")]
     IncorrectChecksum,
-
-    #[error("This account is not authorized for this action")]
     Forbidden,
-
-    #[error("Must explicitly express your intention to replace the release")]
     NotReplacing,
-
-    #[error("Can only modify a release up to one hour after publication")]
     LateModification,
-
-    #[error("Can only delete a release up to one hour after publication")]
     LateDeletion,
-
-    #[error("The oauth request wasn't approved in time")]
     OAuthTimeout,
-
-    #[error("The oauth request was rejected")]
     OAuthAccessDenied,
-
-    #[error("The oauth token expired before the request was approved")]
     ExpiredToken,
-
-    #[error("The oauth refresh token was expired, revoked, or already used")]
     OAuthRefreshTokenRejected,
-
-    #[error("The supplied one-time-password was not correct")]
     IncorrectOneTimePassword,
 }
 
@@ -816,6 +776,54 @@ impl ApiError {
     pub fn is_invalid_protobuf(&self) -> bool {
         matches!(self, Self::InvalidProtobuf(_))
     }
+
+    pub fn summarise(&self) -> String {
+        match self {
+            ApiError::Json(error) => error.to_string(),
+            ApiError::Io(error) => error.to_string(),
+            ApiError::RateLimited => "The rate limit for the Hex API has been exceeded".into(),
+            ApiError::InvalidCredentials => "Invalid authentication credentials".into(),
+            ApiError::UnexpectedResponse(status_code, message) => {
+                format!("An unexpected response was sent by Hex: {status_code}: {message}")
+            }
+            ApiError::InvalidPackageNameFormat(package) => {
+                format!("The given package name {package} is not valid")
+            }
+            ApiError::IncorrectPayloadSignature => {
+                "The payload signature does not match the downloaded payload".into()
+            }
+            ApiError::InvalidProtobuf(decode_error) => decode_error.to_string(),
+            ApiError::InvalidVersionFormat(error) => format!("Unexpected version format {error}"),
+            ApiError::NotFound => "Resource was not found".into(),
+            ApiError::InvalidVersionRequirementFormat(error) => {
+                format!("The version requirement format {error} is not valid")
+            }
+            ApiError::IncorrectChecksum => {
+                "The downloaded data did not have the expected checksum".into()
+            }
+            ApiError::Forbidden => "This account is not authorized for this action".into(),
+            ApiError::NotReplacing => {
+                "Must explicitly express your intention to replace the release".into()
+            }
+            ApiError::LateModification => {
+                "Can only modify a release up to one hour after publication".into()
+            }
+            ApiError::LateDeletion => {
+                "Can only delete a release up to one hour after publication".into()
+            }
+            ApiError::OAuthTimeout => "The oauth request wasn't approved in time".into(),
+            ApiError::OAuthAccessDenied => "The oauth request was rejected".into(),
+            ApiError::ExpiredToken => {
+                "The oauth token expired before the request was approved".into()
+            }
+            ApiError::OAuthRefreshTokenRejected => {
+                "The oauth refresh token was expired, revoked, or already used".into()
+            }
+            ApiError::IncorrectOneTimePassword => {
+                "The supplied one-time-password was not correct".into()
+            }
+        }
+    }
 }
 
 /// Read a body and ensure it has the given sha256 digest.
@@ -827,7 +835,7 @@ fn read_and_check_body(reader: impl std::io::Read, checksum: &[u8]) -> Result<Ve
     let mut body = Vec::new();
 
     loop {
-        let count = reader.read(&mut buffer)?;
+        let count = reader.read(&mut buffer).map_err(ApiError::Io)?;
         if count == 0 {
             break;
         }
@@ -1000,40 +1008,61 @@ impl<Meta> Release<Meta> {
 
 #[derive(Debug, PartialEq, Eq, Clone, serde::Deserialize)]
 pub struct ReleaseMeta {
+    #[serde(deserialize_with = "deserialize_package_name")]
     pub app: String,
     pub build_tools: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, serde::Deserialize)]
+static PACKAGE_NAME_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("^[a-z][a-z0-9_]*$").expect("name regex"));
+
+fn deserialize_package_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if PACKAGE_NAME_PATTERN.is_match(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("not a valid package name"))
+    }
+}
+
+fn deserialise_optional_package_name<'de, D>(deserialiser: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<&str> = Deserialize::deserialize(deserialiser)?;
+    match value {
+        Some(name) => {
+            if PACKAGE_NAME_PATTERN.is_match(name) {
+                Ok(Some(name.into()))
+            } else {
+                Err(serde::de::Error::custom("not a valid package name"))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, serde::Deserialize, serde::Serialize)]
 pub struct RetirementStatus {
     pub reason: RetirementReason,
     pub message: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, serde::Deserialize, serde::Serialize)]
 pub enum RetirementReason {
+    #[serde(rename = "other")]
     Other,
+    #[serde(rename = "invalid")]
     Invalid,
+    #[serde(rename = "security")]
     Security,
+    #[serde(rename = "deprecated")]
     Deprecated,
+    #[serde(rename = "renamed")]
     Renamed,
-}
-
-impl<'de> serde::Deserialize<'de> for RetirementReason {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s: &str = serde::de::Deserialize::deserialize(deserializer)?;
-        match s {
-            "other" => Ok(RetirementReason::Other),
-            "invalid" => Ok(RetirementReason::Invalid),
-            "security" => Ok(RetirementReason::Security),
-            "deprecated" => Ok(RetirementReason::Deprecated),
-            "renamed" => Ok(RetirementReason::Renamed),
-            _ => Err(serde::de::Error::custom("unknown retirement reason type")),
-        }
-    }
 }
 
 impl RetirementReason {
@@ -1067,30 +1096,18 @@ pub struct SecurityAdvisory {
     pub aliases: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum AdvisorySeverity {
+    #[serde(rename = "none")]
     None,
+    #[serde(rename = "low")]
     Low,
+    #[serde(rename = "medium")]
     Medium,
+    #[serde(rename = "high")]
     High,
+    #[serde(rename = "critical")]
     Critical,
-}
-
-impl<'de> serde::Deserialize<'de> for AdvisorySeverity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s: &str = serde::de::Deserialize::deserialize(deserializer)?;
-        match s {
-            "none" => Ok(AdvisorySeverity::None),
-            "low" => Ok(AdvisorySeverity::Low),
-            "medium" => Ok(AdvisorySeverity::Medium),
-            "high" => Ok(AdvisorySeverity::High),
-            "critical" => Ok(AdvisorySeverity::Critical),
-            _ => Err(serde::de::Error::custom("unknown advisory severity type")),
-        }
-    }
 }
 
 impl AdvisorySeverity {
@@ -1112,6 +1129,7 @@ pub struct Dependency {
     /// If true the package is optional and does not need to be resolved
     /// unless another package has specified it as a non-optional dependency.
     pub optional: bool,
+    #[serde(deserialize_with = "deserialise_optional_package_name")]
     /// If set is the OTP application name of the dependency, if not set the
     /// application name is the same as the package name
     pub app: Option<String>,
@@ -1193,7 +1211,7 @@ pub fn api_get_package_release_response(
     let (parts, body) = response.into_parts();
 
     match parts.status {
-        StatusCode::OK => Ok(serde_json::from_slice(&body)?),
+        StatusCode::OK => Ok(serde_json::from_slice(&body).map_err(ApiError::Json)?),
         StatusCode::NOT_FOUND => Err(ApiError::NotFound),
         StatusCode::TOO_MANY_REQUESTS => Err(ApiError::RateLimited),
         StatusCode::UNAUTHORIZED => Err(unauthorised_response(&parts.headers)),
@@ -1235,7 +1253,8 @@ pub fn oauth_device_authorisation_response(
         status => return Err(ApiError::unexpected_response(status, body)),
     };
 
-    let data: DeviceAuthorisationResponseBody = serde_json::from_slice(&body)?;
+    let data: DeviceAuthorisationResponseBody =
+        serde_json::from_slice(&body).map_err(ApiError::Json)?;
     let poll_interval = Duration::from_secs(data.poll_interval_seconds);
     let verification_uri = data
         .verification_uri_complete
@@ -1294,7 +1313,7 @@ impl OAuthDeviceAuthorisation {
             status => return Err(ApiError::unexpected_response(status, body)),
         };
 
-        let data: PollResponseBody = serde_json::from_slice(&body)?;
+        let data: PollResponseBody = serde_json::from_slice(&body).map_err(ApiError::Json)?;
         match data.into_result() {
             Ok(tokens) => Ok(PollStep::Done(tokens)),
 
@@ -1419,7 +1438,7 @@ pub fn oauth_refresh_token_response(
         status => return Err(ApiError::unexpected_response(status, body)),
     };
 
-    Ok(serde_json::from_slice(&body)?)
+    serde_json::from_slice(&body).map_err(ApiError::Json)
 }
 
 /// Get information about the currently authenticated user.
@@ -1440,7 +1459,7 @@ pub fn get_me_response(response: http::Response<Vec<u8>>) -> Result<Me, ApiError
         status => return Err(ApiError::unexpected_response(status, body)),
     };
 
-    Ok(serde_json::from_slice(&body)?)
+    serde_json::from_slice(&body).map_err(ApiError::Json)
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, serde::Deserialize)]

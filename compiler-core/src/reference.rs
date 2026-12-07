@@ -74,13 +74,26 @@ pub enum ReferenceKind {
     /// import gleam/dynamic/decode.{type Dynamic}
     /// //                                ^^^^^^^ Import
     /// ```
-    /// The contained span is the location of `as ...` part, if it exists,
-    /// otherwise it will just be empty. For example:
-    /// ```gleam
-    /// import gleam/option.{None as Nothing}
-    /// //                       ^^^^^^^^^^^ Alias span
-    /// ```
-    Import(SrcSpan),
+    Import {
+        /// Full location of the import:
+        ///
+        /// ```gleam
+        /// import gleam/option.{type Option as Wibble}
+        /// //                   ^^^^^^^^^^^^^^^^^^^^^
+        /// import gleam/option.{Some as Wibble}
+        /// //                   ^^^^^^^^^^^^^^
+        /// ```
+        location: SrcSpan,
+        /// End position of the name:
+        ///
+        /// ```gleam
+        /// import gleam/option.{type Option as Wibble}
+        /// //                              ^
+        /// import gleam/option.{type Option}
+        /// //                             ^
+        /// ```
+        name_end_position: u32,
+    },
     /// The original definition location of a type or value. This also counts as
     /// a reference for renaming and "find references" purposes. For example:
     ///
@@ -198,9 +211,11 @@ pub struct LabelReference {
 /// The syntax used to write a record field label where it is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LabelSyntax {
-    /// The label is written out on its own, as in `Wibble(label: value)` or
-    /// `record.label`, so renaming it is a simple replacement.
-    Longhand,
+    /// The label is part of a call, pattern, or record update argument, as in
+    /// `Wibble(label: value)`.
+    Argument,
+    /// The label is part of a record access expression, as in `record.label`.
+    RecordAccess,
     /// The label shorthand syntax (`label:`), which stands for both the label
     /// and a variable with the same name. Renaming the field then has to
     /// expand it so the value keeps its name: `wibble:` becomes
@@ -648,7 +663,7 @@ impl ReferenceTracker {
                 };
                 self.register_module_name_reference(module.clone(), reference);
             }
-            ReferenceKind::Import(_) | ReferenceKind::Definition => {}
+            ReferenceKind::Import { .. } | ReferenceKind::Definition => {}
             ReferenceKind::Alias | ReferenceKind::Unqualified => {
                 self.add_reference_edge(referenced_name.clone(), EntityLayer::Value);
             }
@@ -681,7 +696,7 @@ impl ReferenceTracker {
                 };
                 self.register_module_name_reference(module.clone(), reference);
             }
-            ReferenceKind::Import(_) | ReferenceKind::Definition => {}
+            ReferenceKind::Import { .. } | ReferenceKind::Definition => {}
             ReferenceKind::Alias | ReferenceKind::Unqualified => {
                 self.register_type_reference_in_call_graph(referenced_name.clone());
             }

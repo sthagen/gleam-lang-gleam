@@ -17,15 +17,19 @@ use ecow::{EcoString, eco_format};
 use flate2::read::GzDecoder;
 use gleam_core::{
     Error, Result,
+    audit::{Audit, AuditOutputFormat},
     build::{Mode, SourceFingerprint, Target, Telemetry},
     config::PackageConfig,
-    dependency::{self, PackageFetchError},
-    error::{FileIoAction, FileIoCause, FileKind, ShellCommandFailureReason, StandardIoAction},
+    dependency::{self},
+    error::{
+        DependencyResolutionFailureReason, FileIoAction, FileIoCause, FileKind,
+        ShellCommandFailureReason, StandardIoAction,
+    },
     hex::{self, HEXPM_PUBLIC_KEY},
     io::{HttpClient as _, TarUnpacker, WrappedReader},
     manifest::{Base16Checksum, Manifest, ManifestPackage, ManifestPackageSource, PackageChanges},
     paths::ProjectPaths,
-    requirement::Requirement,
+    requirement::{self, Requirement},
 };
 use hexpm::version::Version;
 use itertools::Itertools;
@@ -98,7 +102,7 @@ pub fn tree(paths: &ProjectPaths, options: TreeOptions) -> Result<()> {
 fn get_manifest_details(paths: &ProjectPaths) -> Result<(PackageConfig, Manifest)> {
     let runtime = tokio::runtime::Runtime::new().expect("Unable to start Tokio async runtime");
     let config = crate::config::root_config(paths)?;
-    let package_fetcher = PackageFetcher::new(runtime.handle().clone());
+    let package_fetcher = HttpPackageFetcher::new(runtime.handle().clone());
     let dependency_manager = DependencyManagerConfig {
         use_manifest: UseManifest::Yes,
         check_major_versions: CheckMajorVersions::No,
@@ -209,7 +213,7 @@ fn list_dependencies_tree(
             tree.clone(),
             dependency.clone(),
             packages.clone(),
-            accum.clone(),
+            accum,
             invert,
         );
     }
@@ -223,13 +227,13 @@ pub fn outdated(paths: &ProjectPaths) -> Result<()> {
     let total_packages = manifest
         .packages
         .iter()
-        .filter(|package| matches!(package.source, ManifestPackageSource::Hex { .. }))
+        .filter(|package| package.is_hex())
         .count();
 
     let runtime = tokio::runtime::Runtime::new().expect("Unable to start Tokio async runtime");
-    let package_fetcher = PackageFetcher::new(runtime.handle().clone());
+    let package_fetcher = HttpPackageFetcher::new(runtime.handle().clone());
 
-    let version_updates = dependency::check_for_version_updates(&manifest, &package_fetcher);
+    let version_updates = dependency::get_available_updates(&manifest, &package_fetcher);
 
     print!(
         "{}",
@@ -237,6 +241,19 @@ pub fn outdated(paths: &ProjectPaths) -> Result<()> {
     );
 
     Ok(())
+}
+
+pub fn audit(paths: &ProjectPaths, format: AuditOutputFormat) -> Result<i32> {
+    let (_, manifest) = get_manifest_details(paths)?;
+    let runtime = tokio::runtime::Runtime::new().expect("Unable to start Tokio async runtime");
+    let package_fetcher = HttpPackageFetcher::new(runtime.handle().clone());
+    let audit = Audit::audit_manifest(&manifest.packages, &package_fetcher)?;
+
+    print!("{}", audit.as_output(format));
+
+    let exit_status_code = if audit.is_empty() { 0 } else { 1 };
+
+    Ok(exit_status_code)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -361,7 +378,9 @@ fn remove_extra_requirements(config: &PackageConfig, manifest: &mut Manifest) ->
     Ok(())
 }
 
-pub fn parse_gleam_add_specifier(package: &str) -> Result<(EcoString, Requirement)> {
+pub fn parse_gleam_add_specifier(
+    package: &str,
+) -> Result<(EcoString, Requirement), requirement::InvalidVersionFormat> {
     let Some((package, version)) = package.split_once('@') else {
         // Default to the latest version available.
         return Ok((
@@ -374,7 +393,7 @@ pub fn parse_gleam_add_specifier(package: &str) -> Result<(EcoString, Requiremen
     let parts = version.split('.').collect::<Vec<_>>();
     let major = match parts.first() {
         Some(major) => Ok(major),
-        None => Err(Error::InvalidVersionFormat {
+        None => Err(requirement::InvalidVersionFormat {
             input: package.to_string(),
             error: "Failed to parse semantic major version".to_string(),
         }),
@@ -387,7 +406,7 @@ pub fn parse_gleam_add_specifier(package: &str) -> Result<(EcoString, Requiremen
     // Using the major version specifier, calculate the maximum
     // allowable version (i.e., the next major version).
     let Ok(num) = major.parse::<usize>() else {
-        return Err(Error::InvalidVersionFormat {
+        return Err(requirement::InvalidVersionFormat {
             input: version.to_string(),
             error: "Failed to parse semantic major version as integer".to_string(),
         });
@@ -403,7 +422,7 @@ pub fn parse_gleam_add_specifier(package: &str) -> Result<(EcoString, Requiremen
         }
         3 => Requirement::hex(version),
         n => {
-            return Err(Error::InvalidVersionFormat {
+            return Err(requirement::InvalidVersionFormat {
                 input: version.to_string(),
                 error: format!(
                     "Expected up to 3 numbers in version specifier (MAJOR.MINOR.PATCH), found {n}"
@@ -424,7 +443,7 @@ pub fn resolve_and_download<Telem: Telemetry>(
 ) -> Result<Manifest> {
     // Start event loop so we can run async functions to call the Hex API
     let runtime = tokio::runtime::Runtime::new().expect("Unable to start Tokio async runtime");
-    let package_fetcher = PackageFetcher::new(runtime.handle().clone());
+    let package_fetcher = HttpPackageFetcher::new(runtime.handle().clone());
 
     let dependency_manager = config.into_dependency_manager(
         runtime.handle().clone(),
@@ -547,7 +566,6 @@ fn remove_extra_packages<Telem: Telemetry>(
     let _guard = BuildLock::lock_all_build(paths, telemetry)?;
 
     for (package_name, version) in local.extra_local_packages(manifest) {
-        // TODO: test
         // Delete the package source
         let path = paths.build_packages_package(&package_name);
         if path.exists() {
@@ -555,7 +573,6 @@ fn remove_extra_packages<Telem: Telemetry>(
             fs::delete_directory(&path)?;
         }
 
-        // TODO: test
         // Delete any build artefacts for the package
         for mode in Mode::iter() {
             for target in Target::iter() {
@@ -1690,22 +1707,31 @@ fn verified_releases(
         .iter()
         .filter(|(name, _)| !provided.contains_key(name.as_str()))
         .map(|(name, version)| {
-            let package = package_fetcher
-                .get_dependencies(name)
-                .map_err(|error| Error::DependencyResolutionError(error.to_string()))?;
+            let package = package_fetcher.get_package(name).map_err(|error| {
+                Error::DependencyResolutionError {
+                    reason: DependencyResolutionFailureReason::ErrorFetchingPackage {
+                        reason: Box::new(error),
+                    },
+                }
+            })?;
+
             let release = package
                 .releases
                 .iter()
                 .find(|release| &release.version == version)
-                .ok_or_else(|| {
-                    Error::DependencyResolutionError(format!(
-                        "The signed registry metadata for {name} did not include the release {version}"
-                    ))
+                .ok_or_else(|| Error::DependencyResolutionError {
+                    reason: DependencyResolutionFailureReason::MissingSignedVersion {
+                        package: name.clone(),
+                        version: version.clone(),
+                    },
                 })?;
             if release.outer_checksum.is_empty() {
-                return Err(Error::DependencyResolutionError(format!(
-                    "The signed registry metadata for {name}@{version} did not include a checksum"
-                )));
+                return Err(Error::DependencyResolutionError {
+                    reason: DependencyResolutionFailureReason::MissingSignedChecksum {
+                        package: name.clone(),
+                        version: version.clone(),
+                    },
+                });
             }
             let requirements = release
                 .requirements
@@ -1758,14 +1784,14 @@ fn hex_manifest_package(
     }
 }
 
-struct PackageFetcher {
+struct HttpPackageFetcher {
     runtime_cache: RefCell<HashMap<String, Rc<hexpm::Package>>>,
     runtime: tokio::runtime::Handle,
     http: HttpClient,
     credentials: Option<hexpm::Credentials>,
 }
 
-impl PackageFetcher {
+impl HttpPackageFetcher {
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
         Self {
             runtime_cache: RefCell::new(HashMap::new()),
@@ -1781,6 +1807,34 @@ impl PackageFetcher {
     fn cache_package(&self, package: &str, result: Rc<hexpm::Package>) {
         let mut runtime_cache = self.runtime_cache.borrow_mut();
         let _ = runtime_cache.insert(package.to_string(), result);
+    }
+}
+
+impl dependency::PackageFetcher for HttpPackageFetcher {
+    fn get_package(&self, package_name: &str) -> Result<Rc<hexpm::Package>, Error> {
+        {
+            let runtime_cache = self.runtime_cache.borrow();
+            let result = runtime_cache.get(package_name);
+
+            if let Some(result) = result {
+                return Ok(result.clone());
+            }
+        }
+
+        tracing::debug!(package = package_name, "looking_up_hex_package");
+        let config = hexpm::Config::new();
+        let request = hexpm::repository_v2_get_package_request(
+            package_name,
+            self.credentials.as_ref(),
+            &config,
+        );
+        let response = self.runtime.block_on(self.http.send(request))?;
+
+        let package = hexpm::repository_v2_get_package_response(response, HEXPM_PUBLIC_KEY)
+            .map_err(Error::hex)?;
+        let package = Rc::new(package);
+        self.cache_package(package_name, Rc::clone(&package));
+        Ok(package)
     }
 }
 
@@ -1807,34 +1861,5 @@ impl TarUnpacker for Untar {
         mut archive: tar::Archive<GzDecoder<tar::Entry<'_, WrappedReader>>>,
     ) -> std::io::Result<()> {
         archive.unpack(path)
-    }
-}
-
-impl dependency::PackageFetcher for PackageFetcher {
-    fn get_dependencies(&self, package: &str) -> Result<Rc<hexpm::Package>, PackageFetchError> {
-        {
-            let runtime_cache = self.runtime_cache.borrow();
-            let result = runtime_cache.get(package);
-
-            if let Some(result) = result {
-                return Ok(result.clone());
-            }
-        }
-
-        tracing::debug!(package = package, "looking_up_hex_package");
-        let config = hexpm::Config::new();
-        let request =
-            hexpm::repository_v2_get_package_request(package, self.credentials.as_ref(), &config);
-        let response = self
-            .runtime
-            .block_on(self.http.send(request))
-            .map_err(PackageFetchError::fetch_error)?;
-
-        let pkg = hexpm::repository_v2_get_package_response(response, HEXPM_PUBLIC_KEY)
-            .map_err(|error| PackageFetchError::from_api_error(error, package))?;
-        let pkg = Rc::new(pkg);
-        let pkg_ref = Rc::clone(&pkg);
-        self.cache_package(package, pkg);
-        Ok(pkg_ref)
     }
 }

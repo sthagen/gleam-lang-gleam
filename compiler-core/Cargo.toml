@@ -3,7 +3,7 @@
 
 [package]
 name = "gleam-core"
-version = "1.19.1"
+version = "1.19.2"
 authors = ["Louis Pilfold <louis@lpil.uk>"]
 edition = "2024"
 license = "Apache-2.0"
@@ -47,6 +47,8 @@ bitvec = { version = "1", features = ["serde"] }
 # Sourcemap generation
 sourcemap = "9"
 indexmap = "2.12.1"
+# ANSI terminal output and escaping
+anstream = "1"
 
 src-span.workspace = true
 num-bigint.workspace = true
@@ -65,7 +67,6 @@ erlang-generation = { path = "../erlang-generation" }
 http.workspace = true
 imbl.workspace = true
 itertools.workspace = true
-lsp-server.workspace = true
 lsp-types.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -73,11 +74,11 @@ serde_json.workspace = true
 strum.workspace = true
 tar.workspace = true
 termcolor.workspace = true
-thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
 vec1.workspace = true
 unicode-segmentation.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
@@ -87,7 +88,3 @@ rand = "0.10"
 # Time types
 time = "0.3"
 ignore.workspace = true
-
-[build-dependencies]
-# Data (de)serialisation
-serde_derive = "1"

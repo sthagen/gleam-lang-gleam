@@ -190,7 +190,9 @@ impl<'expression_typer, 'env, 'module> ConstantTyper<'expression_typer, 'env, 'm
                         constructor: Some(value_constructor),
                         ..
                     } => match &value_constructor.variant {
-                        ValueConstructorVariant::ModuleConstant { literal, .. } => literal.clone(),
+                        ValueConstructorVariant::ModuleConstant { literal, .. } => {
+                            literal.as_ref().clone()
+                        }
                         ValueConstructorVariant::LocalVariable { .. }
                         | ValueConstructorVariant::ModuleFn { .. }
                         | ValueConstructorVariant::Record { .. } => typed_record,
@@ -678,6 +680,11 @@ impl<'expression_typer, 'env, 'module> ConstantTyper<'expression_typer, 'env, 'm
             Some(field_map) => {
                 field_map.reorder(&mut arguments, location, IncorrectArityContext::Function)
             }
+            // If the constructor is not a fun, we should not
+            // attach an error that complains about a labelled argument.
+            // The value not being a function is reported below
+            // when matching the type.
+            None if !constructor.type_.is_fun() => Ok(()),
             // The fun or constructor has no field map and so we error
             // if arguments have been labelled.
             None if constructor.variant.is_record_constructor_function() => {
@@ -901,6 +908,20 @@ impl<'expression_typer, 'env, 'module> ConstantTyper<'expression_typer, 'env, 'm
         } else {
             None
         };
+
+        // We're checking if we have a prepend but no elements, so we can
+        // provide an error telling the developer to just use the list directly.
+        // Like this: `[..tail]`.
+        if let Some(ref tail) = tail
+            && elements.is_empty()
+        {
+            self.typer
+                .problems
+                .error(Error::ListPrependWithoutElements {
+                    location,
+                    tail_location: tail.location(),
+                })
+        }
 
         Constant::List {
             elements,

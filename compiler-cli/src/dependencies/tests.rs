@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2024 The Gleam contributors
 
-use std::{assert_matches, collections::HashMap, rc::Rc};
+use std::{assert_matches, collections::HashMap, fs::FileTimes, rc::Rc};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use ecow::EcoString;
@@ -12,7 +12,7 @@ use gleam_core::{
     Error,
     build::Runtime,
     config::{DenoConfig, DenoFlag, Docs, ErlangConfig, JavaScriptConfig},
-    dependency::{PackageFetchError, PackageFetcher},
+    dependency::PackageFetcher,
     manifest::{Base16Checksum, Manifest, ManifestPackage, ManifestPackageSource},
     paths::ProjectPaths,
     requirement::Requirement,
@@ -1258,8 +1258,7 @@ version = \"1.0.0\"
     // Set fingerprint mtime to some time in the past. This causes the mtime check to fail,
     // so it moves on to checking the fingerprint itself.
     let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
-    let past = filetime::FileTime::from_system_time(past);
-    filetime::set_file_mtime(&fingerprint_path, past).unwrap();
+    std::fs::set_times(&fingerprint_path, FileTimes::new().set_modified(past)).unwrap();
 
     let unchanged = path_dependency_configs_unchanged(&requirements, &paths).unwrap();
     assert!(unchanged, "mtime is outdated, but content has not changed");
@@ -1295,8 +1294,7 @@ wub = \">= 1.0.0\"
 ";
     fs::write(&dep_config_path, config).unwrap();
     let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
-    let future = filetime::FileTime::from_system_time(future);
-    filetime::set_file_mtime(&fingerprint_path, future).unwrap();
+    std::fs::set_times(&fingerprint_path, FileTimes::new().set_modified(future)).unwrap();
 
     let unchanged = path_dependency_configs_unchanged(&requirements, &paths).unwrap();
     assert!(unchanged, "fingerprint is outdated, but mtime is not");
@@ -1961,11 +1959,10 @@ struct FakeFetcher {
 }
 
 impl PackageFetcher for FakeFetcher {
-    fn get_dependencies(&self, package: &str) -> Result<Rc<hexpm::Package>, PackageFetchError> {
-        self.packages
-            .get(package)
-            .map(Rc::clone)
-            .ok_or_else(|| PackageFetchError::NotFoundError(package.to_string()))
+    fn get_package(&self, package: &str) -> Result<Rc<hexpm::Package>, Error> {
+        self.packages.get(package).map(Rc::clone).ok_or_else(|| {
+            panic!("{package} not found, packages should always be present in tests")
+        })
     }
 }
 
@@ -2051,8 +2048,8 @@ fn verified_releases_errors_when_version_absent() {
 
     assert_matches!(
         verified_releases(&fetcher, &resolved, &HashMap::new()),
-        Err(Error::DependencyResolutionError(message))
-            if message == "The signed registry metadata for wibble did not include the release 1.0.0"
+        Err(Error::DependencyResolutionError{ reason })
+            if reason.summarise() == "The signed registry metadata for wibble did not include the release 1.0.0"
     )
 }
 
@@ -2073,8 +2070,8 @@ fn verified_releases_errors_when_checksum_empty() {
 
     assert_matches!(
         verified_releases(&fetcher, &resolved, &HashMap::new()),
-        Err(Error::DependencyResolutionError(message))
-            if message == "The signed registry metadata for wibble@1.0.0 did not include a checksum"
+        Err(Error::DependencyResolutionError{ reason })
+            if reason.summarise() == "The signed registry metadata for wibble@1.0.0 did not include a checksum"
     )
 }
 

@@ -7,9 +7,9 @@ use gleam_core::{
     Error, Result, Warning,
     analyse::name::correct_name_case,
     ast::{
-        self, Constant, CustomType, DefinitionLocation, ModuleConstant, PatternUnusedArguments,
-        TypedArg, TypedClauseGuard, TypedConstant, TypedExpr, TypedFunction, TypedModule,
-        TypedPattern, TypedRecordConstructor,
+        self, Constant, CustomType, DefinitionLocation, HasLocation, ModuleConstant,
+        PatternUnusedArguments, TypedArg, TypedClauseGuard, TypedConstant, TypedExpr,
+        TypedFunction, TypedModule, TypedPattern, TypedRecordConstructor,
     },
     build::{
         ExpressionPosition, Located, Module, UnqualifiedImport, type_constructor_from_modules,
@@ -40,8 +40,9 @@ use std::{
 
 use crate::{
     code_action::{
-        ConvertIntToDifferentBase, DiscardUnusedVariable, RemoveRedundantRecordUpdate,
-        ReplaceUnderscoreWithType, code_action_fix_deprecated_pipe, type_errors_for_module,
+        ConvertIntToDifferentBase, DiscardUnusedVariable, RemoveRedundantListPrepend,
+        RemoveRedundantRecordUpdate, ReplaceUnderscoreWithType, code_action_fix_deprecated_pipe,
+        code_action_undiscard_value, extract_record, type_errors_for_module,
     },
     reference::{
         find_echo_references, find_echo_references_in_module, find_module_references_in_module,
@@ -304,6 +305,11 @@ where
                 return value;
             }
 
+            // Check if an attribute is being written
+            if let Some(value) = completer.attribute_completions() {
+                return value;
+            }
+
             let Some(found) = module.find_node(byte_index) else {
                 return Ok(None);
             };
@@ -476,6 +482,9 @@ where
                 .extend(RemoveUnreachableCaseClauses::new(module, &lines, &params).code_actions());
             actions
                 .extend(RemoveRedundantRecordUpdate::new(module, &lines, &params).code_actions());
+            actions.extend(
+                RemoveRedundantListPrepend::new(&params, &this.error, &lines).code_action(),
+            );
             actions.extend(CollapseNestedCase::new(module, &lines, &params).code_actions());
             actions.extend(FixBinaryOperation::new(module, &lines, &params).code_actions());
             actions
@@ -562,11 +571,13 @@ where
                 .code_actions(),
             );
             actions.extend(DiscardUnusedVariable::new(module, &lines, &params).code_actions());
+            code_action_undiscard_value(module, &lines, &params, &this.error, &mut actions);
             code_action_fix_deprecated_pipe(module, &lines, &params, &mut actions);
             actions.extend(
                 ConvertBetweenDocAndRegularComment::new(module, &lines, &params).code_actions(),
             );
             actions.extend(ConvertIntToDifferentBase::new(module, &lines, &params).code_actions());
+            extract_record(module, &lines, &params, &mut actions);
 
             actions.sort_by_key(|one| {
                 let preferred_key = if one.is_preferred == Some(true) { 0 } else { 1 };

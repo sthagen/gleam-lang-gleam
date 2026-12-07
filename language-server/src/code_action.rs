@@ -9,20 +9,21 @@ use gleam_core::{
     analyse::Inferred,
     ast::{
         self, ArgNames, AssignName, AssignmentKind, BitArraySegmentTruncation, BoundVariable,
-        BoundVariableName, CallArg, CustomType, FunctionLiteralKind, ImplicitCallArgOrigin, Import,
-        InvalidExpression, PIPE_PRECEDENCE, Pattern, PatternUnusedArguments,
-        PipelineAssignmentKind, Publicity, RecordConstructor, StringPrefixLeftSideAssignment,
-        TodoKind, TypeAstConstructorName, TypedArg, TypedAssignment, TypedClauseGuard,
-        TypedDefinitions, TypedExpr, TypedFunction, TypedModuleConstant, TypedPattern,
-        TypedPipelineAssignment, TypedRecordConstructor, TypedStatement, TypedTailPattern,
-        TypedUse, visit::Visit as _,
+        BoundVariableName, CallArg, CustomType, FunctionLiteralKind, HasLocation,
+        ImplicitCallArgOrigin, Import, InvalidExpression, PIPE_PRECEDENCE, Pattern,
+        PatternUnusedArguments, PipelineAssignmentKind, Publicity, RecordConstructor,
+        StringPrefixLeftSideAssignment, TodoKind, TypeAstConstructorName, TypedArg,
+        TypedAssignment, TypedClauseGuard, TypedCustomType, TypedDefinition, TypedDefinitions,
+        TypedExpr, TypedFunction, TypedModuleConstant, TypedPattern, TypedPipelineAssignment,
+        TypedRecordConstructor, TypedStatement, TypedTailPattern, TypedUse, visit::Visit as _,
     },
     build::{Located, Module, Origin},
     config::PackageConfig,
     exhaustiveness::CompiledCase,
     parse::{extra::ModuleExtra, lexer::string_to_keyword},
     paths::ProjectPaths,
-    strings::to_snake_case,
+    reference::{LabelKey, LabelOwner, LabelSyntax},
+    strings::{to_snake_case, to_upper_camel_case},
     type_::{
         self, Error as TypeError, FieldMap, ModuleValueConstructor, Opaque, Type, TypeVar,
         TypedCallArg, ValueConstructor,
@@ -40,7 +41,10 @@ use num_bigint::BigInt;
 use src_span::{LineNumbers, SrcSpan};
 use vec1::{Vec1, vec1};
 
-use crate::engine::{completely_within, position_within};
+use crate::{
+    engine::{completely_within, position_within},
+    lsp_range_to_src_span,
+};
 
 use super::{
     TextEdits,
@@ -1314,25 +1318,62 @@ pub fn code_action_generate_type(
             continue;
         }
 
-        // Insert the new type stub before the top-level definition that
-        // contains the error, so it appears close to where it is used.
-        let (insert_at, is_public) =
-            definition_start_and_publicity_containing(&module.ast.definitions, location.start)
-                .unwrap_or((module.code.len() as u32, false));
-        let insert_range = src_span_to_lsp_range(
-            SrcSpan {
-                start: insert_at,
-                end: insert_at,
-            },
-            line_numbers,
-        );
+        let maybe_definition =
+            definition_containing_position(&module.ast.definitions, location.start);
+
+        let (is_public, insert_at, prefix_newline) = match maybe_definition {
+            // Types -> generate below
+            Some(
+                TypedDefinition::CustomType(CustomType {
+                    end_position: end,
+                    publicity,
+                    ..
+                })
+                | TypedDefinition::TypeAlias(ast::TypeAlias {
+                    location: SrcSpan { start: _, end },
+                    publicity,
+                    ..
+                }),
+            ) => (publicity.is_public(), *end, "\n\n"),
+
+            // Functions and constants -> generate above
+
+            // If the function has any doc comments we want the generated type to
+            // end up above the doc comment too! So we consider the documentation's
+            // start as the start of the function definition.
+            //
+            // The documentation start we track here is the start of the
+            // written content right after the `///`, so we also need to
+            // subtract 3 here to make sure we start before the `///`.
+            Some(TypedDefinition::Function(ast::Function {
+                publicity,
+                documentation: Some((start, _)),
+                ..
+            })) => (publicity.is_public(), start - 3, ""),
+
+            Some(TypedDefinition::Function(ast::Function {
+                publicity,
+                location,
+                ..
+            })) => (publicity.is_public(), location.start, ""),
+
+            Some(TypedDefinition::Constant(ast::ModuleConstant {
+                location,
+                publicity,
+                ..
+            })) => (publicity.is_public(), location.start, ""),
+
+            None => (false, module.code.len() as u32, ""),
+        };
+
+        let insert_range = src_span_to_lsp_range(SrcSpan::new(insert_at, insert_at), line_numbers);
 
         let pub_prefix = if is_public { "pub " } else { "" };
         let new_text = if parameter_names.is_empty() {
-            format!("{pub_prefix}type {name}\n\n")
+            format!("{prefix_newline}{pub_prefix}type {name}\n\n")
         } else {
             let parameters = parameter_names.join(", ");
-            format!("{pub_prefix}type {name}({parameters})\n\n")
+            format!("{prefix_newline}{pub_prefix}type {name}({parameters})\n\n")
         };
 
         let edit = TextEdit {
@@ -1348,38 +1389,16 @@ pub fn code_action_generate_type(
     }
 }
 
-/// Returns the source offset and publicity of the top-level definition that
-/// contains `position`, so the caller can insert code before it.
-fn definition_start_and_publicity_containing(
-    definitions: &TypedDefinitions,
+/// Finds the definition that contains the provided position.
+fn definition_containing_position<'a>(
+    definitions: &'a TypedDefinitions,
     position: u32,
-) -> Option<(u32, bool)> {
-    let functions = definitions
-        .functions
-        .iter()
-        .map(|function| (function.full_location(), function.publicity.is_public()));
-    let custom_types = definitions.custom_types.iter().map(|custom_type| {
-        (
-            custom_type.full_location(),
-            custom_type.publicity.is_public(),
-        )
-    });
-    let type_aliases = definitions
-        .type_aliases
-        .iter()
-        .map(|type_alias| (type_alias.location, type_alias.publicity.is_public()));
-    let constants = definitions
-        .constants
-        .iter()
-        .map(|constant| (constant.location, constant.publicity.is_public()));
+) -> Option<TypedDefinition<'a>> {
+    definitions.iter_definitions().find(|definition| {
+        let span = definition.full_location();
 
-    functions
-        .chain(custom_types)
-        .chain(type_aliases)
-        .chain(constants)
-        .filter(|(span, _)| span.start <= position && position <= span.end)
-        .map(|(span, is_public)| (span.start, is_public))
-        .next()
+        span.start <= position && position <= span.end
+    })
 }
 
 fn suggest_imports(
@@ -2399,6 +2418,9 @@ struct UnqualifiedToQualifiedImportFirstPass<'a> {
     params: &'a CodeActionParams,
     line_numbers: &'a LineNumbers,
     unqualified_constructor: Option<UnqualifiedConstructor<'a>>,
+    /// If we are using this code action while over an import, we want to
+    /// provide a different title.
+    hovering_import: bool,
 }
 
 impl<'a> UnqualifiedToQualifiedImportFirstPass<'a> {
@@ -2412,6 +2434,7 @@ impl<'a> UnqualifiedToQualifiedImportFirstPass<'a> {
             params,
             line_numbers,
             unqualified_constructor: None,
+            hovering_import: false,
         }
     }
 
@@ -2467,6 +2490,48 @@ impl<'a> UnqualifiedToQualifiedImportFirstPass<'a> {
 }
 
 impl<'ast> ast::visit::Visit<'ast> for UnqualifiedToQualifiedImportFirstPass<'ast> {
+    fn visit_typed_import(&mut self, import: &'ast ast::TypedImport) {
+        if !within(
+            self.params.range,
+            src_span_to_lsp_range(import.location, self.line_numbers),
+        ) {
+            return;
+        }
+
+        for value_import in import.unqualified_values.iter() {
+            if let Some(used_name) = import.used_name()
+                && within(
+                    self.params.range,
+                    src_span_to_lsp_range(value_import.location, self.line_numbers),
+                )
+            {
+                self.unqualified_constructor = Some(UnqualifiedConstructor {
+                    constructor: value_import,
+                    module_name: used_name,
+                    layer: ast::Layer::Value,
+                });
+                self.hovering_import = true;
+                return;
+            }
+        }
+        for type_import in import.unqualified_types.iter() {
+            if let Some(used_name) = import.used_name()
+                && within(
+                    self.params.range,
+                    src_span_to_lsp_range(type_import.location, self.line_numbers),
+                )
+            {
+                self.unqualified_constructor = Some(UnqualifiedConstructor {
+                    constructor: type_import,
+                    module_name: used_name,
+                    layer: ast::Layer::Type,
+                });
+                self.hovering_import = true;
+                return;
+            }
+        }
+    }
+
     fn visit_type_ast_constructor(
         &mut self,
         location: &'ast SrcSpan,
@@ -2615,6 +2680,9 @@ struct UnqualifiedToQualifiedImportSecondPass<'a> {
     params: &'a CodeActionParams,
     edits: TextEdits<'a>,
     unqualified_constructor: UnqualifiedConstructor<'a>,
+    /// If we are using this code action while over an import, we want to
+    /// provide a different title.
+    hovering_import: bool,
 }
 
 impl<'a> UnqualifiedToQualifiedImportSecondPass<'a> {
@@ -2623,12 +2691,14 @@ impl<'a> UnqualifiedToQualifiedImportSecondPass<'a> {
         params: &'a CodeActionParams,
         line_numbers: &'a LineNumbers,
         unqualified_constructor: UnqualifiedConstructor<'a>,
+        hovering_import: bool,
     ) -> Self {
         Self {
             module,
             params,
             edits: TextEdits::new(line_numbers),
             unqualified_constructor,
+            hovering_import,
         }
     }
 
@@ -2650,26 +2720,36 @@ impl<'a> UnqualifiedToQualifiedImportSecondPass<'a> {
 
     pub fn code_actions(mut self) -> Vec<CodeAction> {
         self.visit_typed_module(&self.module.ast);
+        self.edit_import();
+
         if self.edits.edits.is_empty() {
             return vec![];
         }
-        self.edit_import();
+
         let mut action = Vec::with_capacity(1);
+
         let UnqualifiedConstructor {
             module_name,
             constructor,
             ..
         } = self.unqualified_constructor;
-        CodeActionBuilder::new(&format!(
-            "Qualify {} as {}.{}",
-            constructor.used_name(),
-            module_name,
-            constructor.name,
-        ))
-        .kind(CodeActionKind::Refactor)
-        .changes(self.params.text_document.uri.clone(), self.edits.edits)
-        .preferred(false)
-        .push_to(&mut action);
+
+        let title = match self.hovering_import {
+            true => format!("Remove unqualified import of {}", constructor.used_name()),
+            false => format!(
+                "Qualify {} as {}.{}",
+                constructor.used_name(),
+                module_name,
+                constructor.name,
+            ),
+        };
+
+        CodeActionBuilder::new(&title)
+            .kind(CodeActionKind::Refactor)
+            .changes(self.params.text_document.uri.clone(), self.edits.edits)
+            .preferred(false)
+            .push_to(&mut action);
+
         action
     }
 
@@ -2849,6 +2929,7 @@ pub fn code_action_convert_unqualified_constructor_to_qualified(
         params,
         line_numbers,
         unqualified_constructor,
+        first_pass.hovering_import,
     );
     let new_actions = second_pass.code_actions();
     actions.extend(new_actions);
@@ -4603,7 +4684,7 @@ impl<'a, IO> GenerateDynamicDecoder<'a, IO> {
     fn constructor_decoder(
         &mut self,
         mode: EncodingMode,
-        custom_type: &ast::TypedCustomType,
+        custom_type: &TypedCustomType,
         constructor: &TypedRecordConstructor,
         nesting: usize,
     ) -> Option<EcoString> {
@@ -4703,7 +4784,7 @@ impl<'a, IO> GenerateDynamicDecoder<'a, IO> {
 }
 
 impl<'ast, IO> ast::visit::Visit<'ast> for GenerateDynamicDecoder<'ast, IO> {
-    fn visit_typed_custom_type(&mut self, custom_type: &'ast ast::TypedCustomType) {
+    fn visit_typed_custom_type(&mut self, custom_type: &'ast TypedCustomType) {
         let range = self
             .edits
             .src_span_to_lsp_range(custom_type.full_location());
@@ -5354,7 +5435,7 @@ fn is_nil_like(type_: &Type) -> bool {
 }
 
 impl<'ast> ast::visit::Visit<'ast> for GenerateJsonEncoder<'ast> {
-    fn visit_typed_custom_type(&mut self, custom_type: &'ast ast::TypedCustomType) {
+    fn visit_typed_custom_type(&mut self, custom_type: &'ast TypedCustomType) {
         let range = self
             .edits
             .src_span_to_lsp_range(custom_type.full_location());
@@ -5518,19 +5599,8 @@ impl<'a, 'b> JsonEncoderPrinter<'a, 'b> {
                         }
                         Some(("gleam/option", "Option", [some])) => {
                             eco_format!(
-                                "case {encoded_value} {{
-{indent}  {none} -> {module_name}.null()
-{indent}  {some}({value}) -> {encoder}
-{indent}}}",
-                                indent = " ".repeat(indent),
-                                none = self
-                                    .printer
-                                    .print_constructor(&"gleam/option".into(), &"None".into()),
-                                some = self
-                                    .printer
-                                    .print_constructor(&"gleam/option".into(), &"Some".into()),
-                                value = if is_nil_like(some) { "_" } else { "value" },
-                                encoder = self.encoder_for("value", some, indent + 2)
+                                "{module_name}.nullable({encoded_value}, {encoder})",
+                                encoder = self.encoder_for("_", some, indent)
                             )
                         }
                         Some(("gleam/dict", "Dict", [key, value])) => {
@@ -8144,6 +8214,7 @@ pub struct ConvertToPipe<'a> {
     params: &'a CodeActionParams,
     edits: TextEdits<'a>,
     argument_to_pipe: Option<ConvertToPipeArg<'a>>,
+    pipeline_needs_outer_braces: bool,
     visited_item: VisitedItem,
 }
 
@@ -8175,10 +8246,13 @@ pub struct ConvertToPipeArg<'a> {
     /// The position (0-based) of the argument.
     position: usize,
     /// The argument we have to pipe.
-    arg: &'a TypedCallArg,
+    argument: &'a TypedCallArg,
     /// The span of the argument following the one we have to pipe, if there's
     /// any.
-    next_arg: Option<SrcSpan>,
+    next_argument: Option<SrcSpan>,
+    /// If the pipeline we're generating has to be wrapped in braces in order
+    /// not to change the meaning of the refactored code.
+    pipeline_needs_outer_braces: bool,
 }
 
 impl<'a> ConvertToPipe<'a> {
@@ -8193,6 +8267,7 @@ impl<'a> ConvertToPipe<'a> {
             edits: TextEdits::new(line_numbers),
             visited_item: VisitedItem::RegularExpression,
             argument_to_pipe: None,
+            pipeline_needs_outer_braces: false,
         }
     }
 
@@ -8203,50 +8278,55 @@ impl<'a> ConvertToPipe<'a> {
             called,
             call,
             position,
-            arg,
-            next_arg,
+            argument,
+            next_argument,
+            pipeline_needs_outer_braces,
         }) = self.argument_to_pipe
         else {
             return vec![];
         };
 
-        let arg_location = if arg.uses_label_shorthand() {
+        let arg_location = if argument.uses_label_shorthand() {
             SrcSpan {
-                start: arg.location.start,
-                end: arg.location.end - 1,
+                start: argument.location.start,
+                end: argument.location.end - 1,
             }
-        } else if arg.label.is_some() {
-            arg.value.location()
+        } else if argument.label.is_some() {
+            argument.value.location()
         } else {
-            arg.location
+            argument.location
         };
 
-        let arg_text = code_at(self.module, arg_location);
+        let argument_text = code_at(self.module, arg_location);
         // If the expression being piped is a binary operation with
         // precedence lower than pipes then we have to wrap it in curly
         // braces to not mess with the order of operations.
-        let arg_text = if let TypedExpr::BinOp { operator, .. } = arg.value
+        let argument_text = if let TypedExpr::BinOp { operator, .. } = argument.value
             && operator.precedence() < PIPE_PRECEDENCE
         {
-            &format!("{{ {arg_text} }}")
+            &format!("{{ {argument_text} }}")
         } else {
-            arg_text
+            argument_text
         };
 
-        match next_arg {
+        match next_argument {
             // When extracting an argument we never want to remove any explicit
             // label that was written down, so in case it is labelled (be it a
             // shorthand or not) we'll always replace the value with a `_`
-            _ if arg.uses_label_shorthand() => self.edits.insert(arg.location.end, " _".into()),
-            _ if arg.label.is_some() => self.edits.replace(arg.value.location(), "_".into()),
+            _ if argument.uses_label_shorthand() => {
+                self.edits.insert(argument.location.end, " _".into())
+            }
+            _ if argument.label.is_some() => {
+                self.edits.replace(argument.value.location(), "_".into())
+            }
 
             // Now we can deal with unlabelled arguments:
             // If we're removing the first argument and there's other arguments
             // after it, we need to delete the comma that was separating the
             // two.
-            Some(next_arg) if position == 0 => self.edits.delete(SrcSpan {
-                start: arg.location.start,
-                end: next_arg.start,
+            Some(next_argument) if position == 0 => self.edits.delete(SrcSpan {
+                start: argument.location.start,
+                end: next_argument.start,
             }),
             // Otherwise, if we're deleting the first argument and there's
             // no other arguments following it, we remove the call's
@@ -8257,12 +8337,23 @@ impl<'a> ConvertToPipe<'a> {
             }),
             // In all other cases we're piping something that is not the first
             // argument so we just replace it with an `_`.
-            _ => self.edits.replace(arg.location, "_".into()),
+            _ => self.edits.replace(argument.location, "_".into()),
         }
 
         // Finally we can add the argument that was removed as the first step
         // of the newly defined pipeline.
-        self.edits.insert(call.start, format!("{arg_text} |> "));
+        self.edits.insert(
+            call.start,
+            if pipeline_needs_outer_braces {
+                format!("{{ {argument_text} |> ")
+            } else {
+                format!("{argument_text} |> ")
+            },
+        );
+
+        if pipeline_needs_outer_braces {
+            self.edits.insert(call.end, " }".into());
+        }
 
         let mut action = Vec::with_capacity(1);
         CodeActionBuilder::new("Convert to pipe")
@@ -8275,6 +8366,67 @@ impl<'a> ConvertToPipe<'a> {
 }
 
 impl<'ast> ast::visit::Visit<'ast> for ConvertToPipe<'ast> {
+    fn visit_typed_expr_record_access(
+        &mut self,
+        _location: &'ast SrcSpan,
+        _field_start: &'ast u32,
+        _type_: &'ast Arc<Type>,
+        _label: &'ast EcoString,
+        _index: &'ast u64,
+        record: &'ast TypedExpr,
+        _documentation: &'ast Option<EcoString>,
+    ) {
+        let pipeline_needs_outer_braces = self.pipeline_needs_outer_braces;
+        if record.is_call() {
+            self.pipeline_needs_outer_braces = true;
+        }
+
+        ast::visit::visit_typed_expr(self, record);
+
+        self.pipeline_needs_outer_braces = pipeline_needs_outer_braces;
+    }
+
+    fn visit_typed_expr_tuple_index(
+        &mut self,
+        _location: &'ast SrcSpan,
+        _type_: &'ast Arc<Type>,
+        _index: &'ast u64,
+        tuple: &'ast TypedExpr,
+    ) {
+        let pipeline_needs_outer_braces = self.pipeline_needs_outer_braces;
+        if tuple.is_call() {
+            self.pipeline_needs_outer_braces = true;
+        }
+
+        ast::visit::visit_typed_expr(self, tuple);
+
+        self.pipeline_needs_outer_braces = pipeline_needs_outer_braces;
+    }
+
+    fn visit_typed_expr_bin_op(
+        &mut self,
+        _location: &'ast SrcSpan,
+        _type_: &'ast Arc<Type>,
+        _operator: &'ast ast::BinOp,
+        _operator_start: &'ast u32,
+        left: &'ast TypedExpr,
+        right: &'ast TypedExpr,
+    ) {
+        let pipeline_needs_outer_braces = self.pipeline_needs_outer_braces;
+        if left.is_call() {
+            self.pipeline_needs_outer_braces = true;
+        }
+        ast::visit::visit_typed_expr(self, left);
+
+        self.pipeline_needs_outer_braces = pipeline_needs_outer_braces;
+        if right.is_call() {
+            self.pipeline_needs_outer_braces = true;
+        }
+        ast::visit::visit_typed_expr(self, right);
+
+        self.pipeline_needs_outer_braces = pipeline_needs_outer_braces;
+    }
+
     fn visit_typed_expr_call(
         &mut self,
         location: &'ast SrcSpan,
@@ -8283,6 +8435,11 @@ impl<'ast> ast::visit::Visit<'ast> for ConvertToPipe<'ast> {
         arguments: &'ast [TypedCallArg],
         _open_parenthesis: &'ast Option<u32>,
     ) {
+        // Anything visited inside this call, like one of its arguments, will
+        // not need braces!
+        let pipeline_needs_outer_braces = self.pipeline_needs_outer_braces;
+        self.pipeline_needs_outer_braces = false;
+
         if arguments.iter().any(|arg| arg.is_capture_hole()) {
             return;
         }
@@ -8344,8 +8501,9 @@ impl<'ast> ast::visit::Visit<'ast> for ConvertToPipe<'ast> {
             called: fun.location(),
             call: *location,
             position,
-            arg,
-            next_arg: arguments
+            argument: arg,
+            pipeline_needs_outer_braces,
+            next_argument: arguments
                 .get(position + 1)
                 .map(|argument| argument.location),
         });
@@ -9468,7 +9626,8 @@ impl<'a> RemoveUnusedImports<'a> {
                 | type_::Warning::UnusedRecursiveArgument { .. }
                 | type_::Warning::JavaScriptBitArrayUnsafeInt { .. }
                 | type_::Warning::PipeIntoCallWhichReturnsFunction { .. }
-                | type_::Warning::EmptyStringBitArraySegment { .. } => None,
+                | type_::Warning::EmptyStringBitArraySegment { .. }
+                | type_::Warning::NilPatternInCaseUsedLikeAnIf { .. } => None,
             })
             .sorted_by_key(|import| import.location())
             .collect_vec();
@@ -9751,7 +9910,7 @@ impl<'a> RemovePrivateOpaque<'a> {
 }
 
 impl<'ast> ast::visit::Visit<'ast> for RemovePrivateOpaque<'ast> {
-    fn visit_typed_custom_type(&mut self, custom_type: &'ast ast::TypedCustomType) {
+    fn visit_typed_custom_type(&mut self, custom_type: &'ast TypedCustomType) {
         let custom_type_range = self.edits.src_span_to_lsp_range(custom_type.location);
         if !within(self.params.range, custom_type_range) {
             return;
@@ -9918,6 +10077,17 @@ impl<'a> CollapseNestedCase<'a> {
             return vec![];
         };
 
+        // We cannot offer the code action when the matched variable is an alias:
+        // we don't actually have a variable we can replace!
+        //
+        // ```gleam
+        // 1 as wobble -> case wobble { ... }
+        // ```
+        //
+        if let BoundVariableName::PatternAlias { .. } = &matched_variable.name {
+            return vec![];
+        }
+
         // Now comes the tricky part: we need to replace the current pattern
         // that is bringing the variable into scope with many new patterns, one
         // for each of the inner clauses.
@@ -9986,6 +10156,10 @@ impl<'a> CollapseNestedCase<'a> {
                         }
 
                         (BoundVariableName::ShorthandLabel { .. }, _) => unreachable!(),
+
+                        (BoundVariableName::PatternAlias { .. }, _) => {
+                            unreachable!("already checked the matched variable can't be an alias")
+                        }
                     };
 
                     let start_of_pattern =
@@ -10011,6 +10185,11 @@ impl<'a> CollapseNestedCase<'a> {
                         &format!(" {new_content}"),
                     );
                 }
+
+                BoundVariable {
+                    name: BoundVariableName::PatternAlias { .. },
+                    ..
+                } => unreachable!("already checked the matched variable can't be an alias"),
             }
 
             new_pattern
@@ -10475,6 +10654,90 @@ impl<'a> RemoveRedundantRecordUpdate<'a> {
             .preferred(true)
             .push_to(&mut action);
         action
+    }
+}
+
+/// A prepend without elements is invalid syntax. This provides a code action
+/// to rewrite it to the correct syntax, for example:
+///
+/// ```gleam
+/// let wibble = [1, 2]
+/// let wobble = [..wibble]
+/// ```
+///
+/// becomes
+///
+/// ```gleam
+/// let wibble = [1, 2]
+/// let wobble = wibble
+/// ```
+///
+pub struct RemoveRedundantListPrepend<'a> {
+    params: &'a CodeActionParams,
+    error: &'a Option<Error>,
+    edits: TextEdits<'a>,
+}
+
+impl<'a> RemoveRedundantListPrepend<'a> {
+    pub fn new(
+        params: &'a CodeActionParams,
+        error: &'a Option<Error>,
+        line_numbers: &'a LineNumbers,
+    ) -> Self {
+        Self {
+            params,
+            error,
+            edits: TextEdits::new(line_numbers),
+        }
+    }
+
+    pub fn code_action(mut self) -> Vec<CodeAction> {
+        let Some(Error::Type {
+            skipped_modules: _,
+            failed_modules,
+        }) = self.error
+        else {
+            return vec![];
+        };
+
+        for failed_module in failed_modules.values() {
+            for error in failed_module.errors.iter() {
+                if let type_::Error::ListPrependWithoutElements {
+                    location,
+                    tail_location,
+                } = error
+                {
+                    let list_range = self.edits.src_span_to_lsp_range(*location);
+                    if !within(self.params.range, list_range) {
+                        continue;
+                    }
+
+                    self.edits.delete(SrcSpan {
+                        start: location.start,
+                        end: tail_location.start,
+                    });
+
+                    self.edits.delete(SrcSpan {
+                        start: tail_location.end,
+                        end: location.end,
+                    });
+                }
+            }
+        }
+
+        if self.edits.edits.is_empty() {
+            return vec![];
+        }
+
+        let mut actions = Vec::with_capacity(1);
+
+        CodeActionBuilder::new("Remove redundant list prepend")
+            .kind(CodeActionKind::QuickFix)
+            .changes(self.params.text_document.uri.clone(), self.edits.edits)
+            .preferred(true)
+            .push_to(&mut actions);
+
+        actions
     }
 }
 
@@ -11822,6 +12085,9 @@ impl<'ast> ast::visit::Visit<'ast> for ExtractFunction<'ast> {
         }
 
         match &mut self.function {
+            // If the selection is inside a single step, like one of its
+            // arguments, we extract what's selected rather than the whole step.
+            None if !within(assignment_range, self.params.range) => {}
             None => {
                 self.function = Some(ExtractedFunction::new(ExtractedValue::PipelineSteps {
                     location: assignment.location,
@@ -12017,6 +12283,34 @@ struct MergeableBranches {
     /// ```
     ///
     patterns_to_merge: Vec<SrcSpan>,
+
+    /// This is a vector containing all the variables that we're gonna have to
+    /// comment out when merging the branches.
+    /// Those are the variables that are not shared by all the branches: leaving
+    /// them would result in invalid Gleam!
+    /// For example:
+    ///
+    /// ```gleam
+    /// case wibble {
+    ///   Wibble(a: something, b:, d) -> todo
+    /// //          ^^^^^^^^^  ^^
+    ///   Wobble(c, d) -> todo
+    /// //       ^ these are all variables to comment out
+    ///   d -> todo
+    /// }
+    /// ```
+    ///
+    /// Merging the branches we'd get:
+    ///
+    /// ```gleam
+    /// case wibble {
+    ///   Wibble(a: _something, b: _, d)
+    ///   | Wobble(_c, d)
+    ///   | d -> todo
+    /// }
+    /// ```
+    ///
+    variables_to_comment_out: Vec<BoundVariable>,
 }
 
 impl<'a> MergeCaseBranches<'a> {
@@ -12036,19 +12330,36 @@ impl<'a> MergeCaseBranches<'a> {
     pub fn code_actions(mut self) -> Vec<CodeAction> {
         self.visit_typed_module(&self.module.ast);
 
-        let Some(mergeable_branches) = self.patterns_to_merge else {
+        let Some(MergeableBranches {
+            body_to_keep,
+            final_body,
+            patterns_to_merge,
+            variables_to_comment_out,
+        }) = self.patterns_to_merge
+        else {
             return vec![];
         };
 
-        for (one, next) in mergeable_branches.patterns_to_merge.iter().tuple_windows() {
+        for BoundVariable { name, location, .. } in variables_to_comment_out {
+            match name {
+                BoundVariableName::Regular { .. } => self.edits.insert(location.start, "_".into()),
+                BoundVariableName::ListTail { .. } => self.edits.delete(location),
+                BoundVariableName::ShorthandLabel { .. } => {
+                    self.edits.insert(location.end, " _".into())
+                }
+                BoundVariableName::PatternAlias { pattern_end, .. } => {
+                    self.edits.delete(SrcSpan::new(pattern_end, location.end))
+                }
+            }
+        }
+
+        for (one, next) in patterns_to_merge.iter().tuple_windows() {
             self.edits
                 .replace(SrcSpan::new(one.end, next.start), " | ".into());
         }
 
-        self.edits.replace(
-            mergeable_branches.final_body,
-            code_at(self.module, mergeable_branches.body_to_keep).into(),
-        );
+        self.edits
+            .replace(final_body, code_at(self.module, body_to_keep).into());
 
         let mut action = Vec::with_capacity(1);
         CodeActionBuilder::new("Merge case branches")
@@ -12098,6 +12409,19 @@ impl<'a> MergeCaseBranches<'a> {
         let mut clause_patterns_to_merge = vec![reference_clause.pattern_location()];
         let mut final_body = first_hovered_clause.then.location();
 
+        // We keep track of all the variables that are bound in all clauses,
+        // we start with the ones in the first clause and we'll keep adding as
+        // we go over the other ones.
+        let mut all_bound_variables = first_hovered_clause.bound_variables().collect_vec();
+        // We also want to keep track of those variables that are defined in all
+        // the branches. We start with the ones defined by the first one and
+        // will only keep them if they also appear in the other branches as we
+        // go over those.
+        let mut variables_in_all_branches = all_bound_variables
+            .iter()
+            .map(|variable| (variable.name(), variable.type_.clone()))
+            .collect::<HashMap<_, _>>();
+
         for clause in clauses {
             // As soon as we find a clause that can't be merged with the current
             // reference we know we're done looking for consecutive clauses to
@@ -12105,6 +12429,19 @@ impl<'a> MergeCaseBranches<'a> {
             if !clauses_can_be_merged(reference_clause, clause) {
                 break;
             }
+
+            let mut bound_variables_map = HashMap::new();
+            for variable in clause.bound_variables() {
+                let _ = bound_variables_map.insert(variable.name(), variable.type_.clone());
+                all_bound_variables.push(variable);
+            }
+            // We only keep a variable if it is defined both by the previous
+            // clauses and the current one.
+            variables_in_all_branches.retain(|variable, type_| {
+                bound_variables_map
+                    .get(variable)
+                    .is_some_and(|other_type| type_.same_as(other_type))
+            });
 
             clause_patterns_to_merge.push(clause.pattern_location());
             final_body = clause.then.location();
@@ -12125,6 +12462,10 @@ impl<'a> MergeCaseBranches<'a> {
                 final_body,
                 body_to_keep: reference_clause.then.location(),
                 patterns_to_merge: clause_patterns_to_merge,
+                variables_to_comment_out: all_bound_variables
+                    .into_iter()
+                    .filter(|variable| !variables_in_all_branches.contains_key(&variable.name()))
+                    .collect(),
             })
         } else {
             None
@@ -12136,39 +12477,6 @@ fn clauses_can_be_merged(one: &ast::TypedClause, other: &ast::TypedClause) -> bo
     // Two clauses cannot be merged if any of those has an if guard
     if one.guard.is_some() || other.guard.is_some() {
         return false;
-    }
-
-    // Two clauses can only be merged if they define the same variables,
-    // otherwise joining them would result in invalid code.
-    let variables_one = one
-        .bound_variables()
-        .map(|variable| (variable.name(), variable.type_))
-        .collect::<HashMap<_, _>>();
-
-    let variables_other = other
-        .bound_variables()
-        .map(|variable| (variable.name(), variable.type_))
-        .collect::<HashMap<_, _>>();
-
-    for (name, type_) in variables_one.iter() {
-        if let Some(type_other) = variables_other.get(name)
-            && type_other.same_as(type_)
-        {
-            continue;
-        }
-
-        // There's a variable that is not defined in the second branch but
-        // is defined in the first one, or it's defined in the second branch
-        // but it has an incompatible type.
-        return false;
-    }
-
-    for (name, _) in variables_other.iter() {
-        if !variables_one.contains_key(name) {
-            // There's some variables defined in the second branch that are not
-            // defined in the first one, so they can't be merged!
-            return false;
-        }
     }
 
     // Anything can be merged with a simple todo, or the two bodies must be
@@ -12297,7 +12605,7 @@ impl<'a> AddMissingTypeParameter<'a> {
 }
 
 impl<'ast> ast::visit::Visit<'ast> for AddMissingTypeParameter<'ast> {
-    fn visit_typed_custom_type(&mut self, custom_type: &'ast ast::TypedCustomType) {
+    fn visit_typed_custom_type(&mut self, custom_type: &'ast TypedCustomType) {
         let custom_type_range = self
             .edits
             .src_span_to_lsp_range(custom_type.full_location());
@@ -13408,5 +13716,244 @@ impl<'ast> ast::visit::Visit<'ast> for ConvertIntToDifferentBase<'ast> {
         }
 
         self.insert_int(string_value, int_value, location);
+    }
+}
+
+/// Code action to not discard ignored values if we can tell they are needed.
+/// For example:
+///
+/// ```gleam
+/// case x {
+///   [_y] | [_, _y, ..] | _y -> y
+/// // ^^        ^^        ^^    ^ triggering the code action on any of these
+/// //                             would produce the following code:
+/// //[y] | [_, y, ..] | y -> y
+///   _ -> todo
+/// }
+/// ```
+///
+///
+pub fn code_action_undiscard_value(
+    module: &Module,
+    line_numbers: &LineNumbers,
+    params: &CodeActionParams,
+    error: &Option<Error>,
+    actions: &mut Vec<CodeAction>,
+) {
+    let uri = &params.text_document.uri;
+    let Some(errors) = type_errors_for_module(error, module) else {
+        return;
+    };
+
+    let mut edits = TextEdits::new(line_numbers);
+    let cursor_is_within = |position: &SrcSpan| {
+        let range = edits.src_span_to_lsp_range(*position);
+        within(params.range, range)
+    };
+
+    let discarded_locations = errors.into_iter().find_map(|error| {
+        if let type_::Error::UnknownVariable {
+            location,
+            discarded_locations: Some(discarded_locations),
+            name,
+            ..
+        } = error
+            && iter::once(location)
+                .chain(discarded_locations)
+                .any(cursor_is_within)
+        {
+            Some((name, discarded_locations))
+        } else {
+            None
+        }
+    });
+
+    let Some((name, discarded_locations)) = discarded_locations else {
+        return;
+    };
+
+    for discarded_location in discarded_locations {
+        // We need to undiscard the variable: remove the leading `_`.
+        edits.delete(SrcSpan::new(
+            discarded_location.start,
+            discarded_location.start + 1,
+        ));
+    }
+
+    CodeActionBuilder::new(&format!("Change `_{name}` to `{name}`"))
+        .kind(CodeActionKind::QuickFix)
+        .changes(uri.clone(), edits.edits)
+        .preferred(false)
+        .push_to(actions);
+}
+
+/// Provides the "extract record" code action, to refactor a group of fields
+/// into a new record.
+pub fn extract_record(
+    module: &Module,
+    line_numbers: &LineNumbers,
+    params: &CodeActionParams,
+    code_actions: &mut Vec<CodeAction>,
+) {
+    let mut edits = TextEdits::new(line_numbers);
+
+    let span = lsp_range_to_src_span(params.range, line_numbers);
+
+    let Some(type_) = module
+        .ast
+        .definitions
+        .custom_types
+        .iter()
+        .find(|type_| type_.full_location().contains_span(span))
+    else {
+        return;
+    };
+
+    let Some(constructor) = type_
+        .constructors
+        .iter()
+        .find(|constructor| constructor.location.contains_span(span))
+    else {
+        return;
+    };
+
+    let extracted_arguments = constructor
+        .arguments
+        .iter()
+        .filter(|argument| {
+            span.contains(argument.location.start) || span.contains(argument.location.end)
+        })
+        .collect_vec();
+
+    if extracted_arguments.is_empty() {
+        return;
+    }
+
+    // Attempt to figure out what this new record should be named. If the
+    // extracted fields share a prefix (whole words only), that is likely a good
+    // descriptor for the fields together. So two fields called `author_name`
+    // and `author_url` become a record called `Author` with fields `name` and
+    // `url`. If there's not common prefix, we just generate a placeholder name,
+    // `Record`.
+    let shared_prefix = find_shared_prefix(&extracted_arguments);
+    let (record_name, to_strip) = match shared_prefix {
+        Some(shared) => {
+            let together = shared.join("_");
+            (to_upper_camel_case(&together), eco_format!("{together}_"))
+        }
+        None => ("Record".into(), "".into()),
+    };
+
+    let fields = extracted_arguments
+        .iter()
+        .map(|argument| {
+            // Extract the type annotation from the original argument
+            let annotation_location = argument.ast.location();
+            let annotation = module
+                .code
+                .get(annotation_location.start as usize..annotation_location.end as usize)
+                .expect("Location must be valid");
+
+            if let Some((_, label)) = &argument.label {
+                let new_label = label.strip_prefix(to_strip.as_str()).unwrap_or(label);
+                eco_format!("{new_label}: {annotation}")
+            } else {
+                annotation.into()
+            }
+        })
+        .join(", ");
+
+    let new_type = format!(
+        "\n\npub type {record_name} {{
+  {record_name}({fields})
+}}"
+    );
+
+    edits.insert(type_.end_position, new_type);
+
+    // Replace the fields with a new single field referencing the extracted
+    // record
+    let (Some(first_argument), Some(last_argument)) =
+        (extracted_arguments.first(), extracted_arguments.last())
+    else {
+        return;
+    };
+    let new_field_name = to_snake_case(&record_name);
+    let new_field = format!("{}: {record_name}", new_field_name);
+    let extracted_location =
+        SrcSpan::new(first_argument.location.start, last_argument.location.end);
+    edits.replace(extracted_location, new_field);
+
+    // Any place that references the old fields needs to be updated from
+    // `record.old_field` to `record.extracted.new_field.
+    let label_references = &module.ast.type_info.references.label_references;
+
+    for argument in extracted_arguments.iter() {
+        let Some((_, label)) = &argument.label else {
+            continue;
+        };
+
+        let Some(references) = label_references.get(&LabelKey {
+            owner: LabelOwner::Record {
+                module: module.name.clone(),
+                name: constructor.name.clone(),
+            },
+            label: label.clone(),
+        }) else {
+            continue;
+        };
+
+        let new_label_name = label.strip_prefix(to_strip.as_str()).unwrap_or(label);
+        let label_replacement = format!("{new_field_name}.{new_label_name}");
+
+        for reference in references {
+            match reference.syntax {
+                // For code using the field outside of record access, it's not
+                // straightforward to refactor it, so we ignore that case for
+                // now.
+                LabelSyntax::Argument | LabelSyntax::Shorthand => {}
+                LabelSyntax::RecordAccess => {
+                    edits.replace(reference.location, label_replacement.clone());
+                }
+            }
+        }
+    }
+
+    CodeActionBuilder::new("Extract record")
+        .kind(CodeActionKind::RefactorExtract)
+        .changes(
+            params.text_document.uri.clone(),
+            std::mem::take(&mut edits.edits),
+        )
+        .preferred(false)
+        .push_to(code_actions);
+}
+
+/// Find the words that are shared at the beginning of a set of record field
+/// names.
+fn find_shared_prefix<'a>(
+    arguments: &[&'a ast::RecordConstructorArg<Arc<Type>>],
+) -> Option<Vec<&'a str>> {
+    let (first, arguments) = arguments.split_first()?;
+    let mut shared_prefix = first.label.as_ref()?.1.split('_').collect_vec();
+
+    for argument in arguments {
+        let mut name_parts = argument.label.as_ref()?.1.split('_');
+        let mut all_so_far = true;
+        shared_prefix.retain(|shared| {
+            let matches = name_parts.next() == Some(shared);
+            if matches {
+                all_so_far
+            } else {
+                all_so_far = false;
+                false
+            }
+        })
+    }
+
+    if shared_prefix.is_empty() {
+        None
+    } else {
+        Some(shared_prefix)
     }
 }

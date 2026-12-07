@@ -3,17 +3,14 @@
 
 [package]
 name = "test-commands"
-version = "1.19.1"
+version = "1.19.2"
 authors = ["Louis Pilfold <louis@lpil.uk>"]
 edition = "2024"
 license = "Apache-2.0"
 
-[dependencies]
+[dev-dependencies]
 gleam-core = { path = "../compiler-core" }
 gleam-cli = { path = "../compiler-cli" }
-test-helpers-rs = { path = "../test-helpers-rs" }
 camino = { workspace = true, features = ["serde1"] }
 tempfile.workspace = true
-
-[dev-dependencies]
 insta.workspace = true

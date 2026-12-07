@@ -251,6 +251,22 @@ pub fn go(x, y) {
     );
 }
 
+// https://github.com/gleam-lang/gleam/issues/6506
+#[test]
+fn segment_with_size_zero_is_kept_if_it_is_not_a_pure_value_constructor() {
+    assert_js!(
+        r#"
+fn fail() -> Int {
+  panic as "oh no!"
+}
+
+pub fn main() {
+  <<fail():size(0)>>
+}
+"#,
+    );
+}
+
 #[test]
 fn variable() {
     assert_js!(
@@ -2515,6 +2531,10 @@ fn unit_with_bits_option_constant() {
         "
 pub const bits = <<1, 2, 3>>
 pub const more_bits = <<bits:bits-size(3)-unit(8)>>
+
+pub fn main() {
+  more_bits
+}
 "
     );
 }
@@ -2917,6 +2937,51 @@ pub fn go(bits: BitArray, flag: Bool) -> Int {
     <<1, 2 as y>> -> y
     _ -> -1
   }
+}
+"#,
+    );
+}
+
+// https://github.com/gleam-lang/gleam/issues/6509
+#[test]
+fn bit_array_segment_with_compile_time_known_negative_size_becomes_0() {
+    assert_js!(
+        r#"
+pub fn go(bits) {
+  <<bits:bits-size(-2)>>
+}
+"#,
+    );
+}
+
+#[test]
+fn bit_array_segment_with_compile_time_known_positive_size() {
+    assert_js!(
+        r#"
+pub fn go(bits) {
+  <<bits:bits-size(2)>>
+}
+"#,
+    );
+}
+
+#[test]
+fn bit_array_segment_with_posibly_negative_size_is_wrapped_in_max() {
+    assert_js!(
+        r#"
+pub fn go(bits, size) {
+  <<bits:bits-size(size)>>
+}
+"#,
+    );
+}
+
+#[test]
+fn bit_array_segment_with_posibly_negative_size_is_wrapped_in_max_2() {
+    assert_js!(
+        r#"
+pub fn go(bits, size) {
+  <<bits:bits-size(size * 11)>>
 }
 "#,
     );

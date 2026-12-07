@@ -2977,11 +2977,11 @@ fn assert_suitable_main_function_not_module_function() {
             documentation: None,
             location: SrcSpan::default(),
             module: "module".into(),
-            literal: Constant::Int {
+            literal: Arc::new(Constant::Int {
                 location: SrcSpan::default(),
                 value: "1".into(),
                 int_value: 1.into(),
-            },
+            }),
             implementations: Implementations {
                 gleam: true,
                 uses_erlang_externals: false,
@@ -3653,4 +3653,27 @@ const list = [3, 4, 5]
 pub const full_list = [1.0, 2.0, ..list]
 "
     );
+}
+
+#[test]
+fn redundant_list_prepend_variable() {
+    assert_module_error!(
+        "fn main() {
+  let wibble = [1, 2]
+  let wobble = [..wibble]
+}"
+    );
+}
+
+#[test]
+fn redundant_list_prepend_constant() {
+    assert_module_error!(
+        "const wibble = [1, 2]
+const wobble = [..wibble]"
+    );
+}
+
+#[test]
+fn redundant_list_prepend_nested() {
+    assert_module_error!("const wibble = [..[..[..[..[1, 2]]]]]");
 }

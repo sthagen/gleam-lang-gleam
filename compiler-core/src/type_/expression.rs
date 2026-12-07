@@ -27,7 +27,7 @@ use hexpm::version::{LowestVersion, Version};
 use imbl::hashmap;
 use itertools::Itertools;
 use num_bigint::BigInt;
-use vec1::Vec1;
+use vec1::{Vec1, vec1};
 
 #[derive(
     Clone, Copy, Debug, Eq, PartialOrd, Ord, PartialEq, serde::Serialize, serde::Deserialize,
@@ -482,7 +482,19 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
 
             UntypedExpr::Fn {
                 location,
-                kind,
+                kind: kind @ FunctionLiteralKind::Capture { .. },
+                arguments,
+                body,
+                return_annotation,
+                ..
+            } => {
+                Ok(self.infer_function_capture(arguments, body, kind, return_annotation, location))
+            }
+
+            UntypedExpr::Fn {
+                location,
+                kind:
+                    kind @ (FunctionLiteralKind::Use { .. } | FunctionLiteralKind::Anonymous { .. }),
                 arguments,
                 body,
                 return_annotation,
@@ -542,7 +554,7 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                 index,
                 tuple,
                 ..
-            } => self.infer_tuple_index(*tuple, index, location),
+            } => Ok(self.infer_tuple_index(*tuple, index, location)),
 
             UntypedExpr::BitArray { location, segments } => {
                 self.infer_bit_array(segments, location)
@@ -1070,6 +1082,147 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
         }
     }
 
+    fn infer_function_capture(
+        &mut self,
+        arguments: Vec<UntypedArg>,
+        body: Vec1<UntypedStatement>,
+        kind: FunctionLiteralKind,
+        return_annotation: Option<TypeAst>,
+        location: SrcSpan,
+    ) -> TypedExpr {
+        // Normally, a function capture like:
+        // ```
+        // <function>(a, _, b)
+        // ```
+        // is compiled as:
+        // ```
+        // fn(_capture) { <function>(a, _capture, b) }
+        // ```
+        //
+        // However, if `<function>` is an `UntypedExpr::Call`, `UntypedExpr::TupleIndex`,
+        // or a record `UntypedExpr::FieldAccess`, we want to capture the function returned by
+        // that expression. To avoid re-evaluating `<function>` on every call, it is
+        // compiled into a block that binds the result to a temporary variable first:
+        // ```
+        // {
+        //   let tmp = <function> // Evaluate <function> and assign it to `tmp`
+        //   fn(_capture) { tmp(a, _capture, b) }
+        // }
+        // ```
+        //
+        // Note: Variables are distinguished by their `location` (`SrcSpan`), so they
+        // must be set carefully. In particular, the location of the compiler-generated
+        // variable `tmp` and the location of the anonymous function argument `_capture`
+        // must be distinct.
+        if let Statement::Expression(UntypedExpr::Call {
+            location: call_location,
+            fun,
+            arguments: call_arguments,
+            open_parenthesis,
+        }) = body.first()
+        {
+            match &**fun {
+                // A module access like `other.wibble(_)` is captured like a
+                // normal function, so it keeps its argument labels.
+                UntypedExpr::FieldAccess {
+                    container, label, ..
+                } if self.is_module_access(container, label) => {
+                    self.infer_fn(arguments, &[], body, kind, return_annotation, location)
+                }
+
+                UntypedExpr::Call { .. }
+                | UntypedExpr::TupleIndex { .. }
+                | UntypedExpr::FieldAccess { .. } => {
+                    let capture_location = call_arguments
+                        .iter()
+                        .find(|i| i.is_capture_hole())
+                        .expect("capture hole not found")
+                        .location;
+
+                    let tmp_value_name: EcoString = "tmp".into();
+                    let capture_value_name: EcoString = CAPTURE_VARIABLE.into();
+
+                    let tmp = Pattern::Variable {
+                        location: *call_location,
+                        name: tmp_value_name.clone(),
+                        type_: (),
+                        origin: VariableOrigin {
+                            syntax: VariableSyntax::Generated,
+                            declaration: VariableDeclaration::LetPattern,
+                        },
+                    };
+
+                    let call = UntypedExpr::Call {
+                        location: *call_location,
+                        fun: Box::new(UntypedExpr::Var {
+                            location: fun.location(),
+                            name: tmp_value_name,
+                        }),
+                        arguments: call_arguments.clone(),
+                        open_parenthesis: *open_parenthesis,
+                    };
+
+                    let fn_ = UntypedExpr::Fn {
+                        location: *call_location,
+                        kind: FunctionLiteralKind::Anonymous {
+                            head: *call_location,
+                        },
+                        end_of_head_byte_index: call_location.end,
+                        arguments: vec![Arg {
+                            names: ArgNames::Named {
+                                name: capture_value_name,
+                                location: capture_location,
+                            },
+                            type_: (),
+                            location: *call_location,
+                            annotation: None,
+                        }],
+                        body: vec1![Statement::Expression(call)],
+                        return_annotation: None,
+                    };
+
+                    self.infer_block(
+                        vec1![
+                            Statement::Assignment(Box::new(Assignment {
+                                location: *call_location,
+                                value: *fun.clone(),
+                                pattern: tmp,
+                                kind: AssignmentKind::Let,
+                                compiled_case: CompiledCase::failure(),
+                                annotation: None
+                            })),
+                            Statement::Expression(fn_)
+                        ],
+                        *call_location,
+                    )
+                }
+
+                UntypedExpr::Int { .. }
+                | UntypedExpr::Var { .. }
+                | UntypedExpr::List { .. }
+                | UntypedExpr::Case { .. }
+                | UntypedExpr::Todo { .. }
+                | UntypedExpr::Echo { .. }
+                | UntypedExpr::Float { .. }
+                | UntypedExpr::Block { .. }
+                | UntypedExpr::Pipeline { .. }
+                | UntypedExpr::BinOp { .. }
+                | UntypedExpr::Panic { .. }
+                | UntypedExpr::String { .. }
+                | UntypedExpr::BitArray { .. }
+                | UntypedExpr::NegateInt { .. }
+                | UntypedExpr::NegateBool { .. }
+                | UntypedExpr::RecordUpdate { .. }
+                | UntypedExpr::Tuple { .. }
+                | UntypedExpr::Fn { .. } => {
+                    self.infer_fn(arguments, &[], body, kind, return_annotation, location)
+                }
+            }
+        } else {
+            self.infer_fn(arguments, &[], body, kind, return_annotation, location)
+        }
+    }
+
     fn infer_fn(
         &mut self,
         arguments: Vec<UntypedArg>,
@@ -1163,10 +1316,7 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
         match &names {
             ArgNames::Named { .. } | ArgNames::NamedLabelled { .. } => (),
             ArgNames::Discard { name, .. } | ArgNames::LabelledDiscard { name, .. } => {
-                let _ = self
-                    .environment
-                    .discarded_names
-                    .insert(name.clone(), location);
+                self.environment.new_discarded_name(name.clone(), location);
             }
         }
 
@@ -1291,6 +1441,19 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
             }
             None => None,
         };
+
+        // We're checking if we have a prepend but no elements, so we can
+        // provide an error telling the developer to just use the list directly.
+        // Like this: `[..tail]`.
+        if let Some(ref tail) = tail
+            && inferred_elements.is_empty()
+        {
+            self.problems.error(Error::ListPrependWithoutElements {
+                location,
+                tail_location: tail.location(),
+            })
+        }
+
         TypedExpr::List {
             location,
             type_,
@@ -1371,6 +1534,33 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
         }
     }
 
+    /// Returns true if `infer_field_access` will treat `container.label` as a
+    /// module access. It makes the same choice without inferring anything.
+    fn is_module_access(&self, container: &UntypedExpr, label: &EcoString) -> bool {
+        let UntypedExpr::Var { name, .. } = container else {
+            return false;
+        };
+
+        // If no variable has this name then it can only be a module.
+        let Some(variable) = self.environment.scope.get(name) else {
+            return true;
+        };
+
+        // We only use the module if the variable has no field with this label
+        // and the module has a value with it.
+        let has_field = self
+            .record_accessors(&variable.type_)
+            .is_some_and(|(_, fields)| fields.contains_key(label));
+
+        !has_field
+            && self
+                .environment
+                .imported_modules
+                .get(name)
+                .and_then(|(_, module)| module.values.get(label))
+                .is_some_and(|value| value.publicity.is_importable())
+    }
+
     /// Attempts to infer a record access. If the attempt fails, then will fallback to attempting to infer a module access.
     /// If both fail, then the error from the record access will be used.
     fn infer_field_access(
@@ -1447,7 +1637,7 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                             },
                             label.clone(),
                             label_location,
-                            LabelSyntax::Longhand,
+                            LabelSyntax::RecordAccess,
                         );
                     }
                     // If this is actually record access and not module access,
@@ -1583,41 +1773,50 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
         tuple: UntypedExpr,
         index: u64,
         location: SrcSpan,
-    ) -> Result<TypedExpr, Error> {
+    ) -> TypedExpr {
         if let UntypedExpr::TupleIndex { .. } = tuple {
             self.track_feature_usage(FeatureKind::NestedTupleAccess, location);
         }
 
-        let tuple = self.infer_or_error(tuple)?;
-        match collapse_links(tuple.type_()).as_ref() {
-            Type::Tuple { elements } => {
-                let type_ = elements
-                    .get(index as usize)
-                    .ok_or_else(|| Error::OutOfBoundsTupleIndex {
-                        location: SrcSpan {
-                            start: tuple.location().end,
-                            end: location.end,
-                        },
-                        index,
-                        size: elements.len(),
-                    })?
-                    .clone();
-                Ok(TypedExpr::TupleIndex {
-                    location,
-                    index,
-                    tuple: Box::new(tuple),
-                    type_,
-                })
+        let tuple = self.infer(tuple);
+        let type_ = match collapse_links(tuple.type_()).as_ref() {
+            Type::Tuple { elements } if let Some(type_) = elements.get(index as usize) => {
+                type_.clone()
             }
 
-            type_ if type_.is_unbound() => Err(Error::NotATupleUnbound {
-                location: tuple.location(),
-            }),
+            Type::Tuple { elements } => {
+                self.problems.error(Error::OutOfBoundsTupleIndex {
+                    location: SrcSpan {
+                        start: tuple.location().end,
+                        end: location.end,
+                    },
+                    index,
+                    size: elements.len(),
+                });
+                self.new_unbound_var()
+            }
 
-            Type::Named { .. } | Type::Fn { .. } | Type::Var { .. } => Err(Error::NotATuple {
-                location: tuple.location(),
-                given: tuple.type_(),
-            }),
+            type_ if type_.is_unbound() => {
+                self.problems.error(Error::NotATupleUnbound {
+                    location: tuple.location(),
+                });
+                self.new_unbound_var()
+            }
+
+            Type::Named { .. } | Type::Fn { .. } | Type::Var { .. } => {
+                self.problems.error(Error::NotATuple {
+                    location: tuple.location(),
+                    given: tuple.type_(),
+                });
+                self.new_unbound_var()
+            }
+        };
+
+        TypedExpr::TupleIndex {
+            location,
+            type_,
+            index,
+            tuple: Box::new(tuple),
         }
     }
 
@@ -2319,6 +2518,7 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
         let mut typed_clauses = Vec::with_capacity(clauses.len());
         let mut has_a_guard = false;
         let mut all_patterns_are_discards = true;
+
         // NOTE: if there are 0 clauses then there are 0 panics
         let mut all_clauses_panic = !clauses.is_empty();
         let mut patterns_typechecked_successfully = true;
@@ -2368,11 +2568,37 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
         // This is the only case were it actually makes sense to match on a
         // constant value so when checking, we won't emit warnings for matching
         // on a literal value in this case.
-        let case_used_like_if = all_patterns_are_discards && has_a_guard;
+        let has_a_single_nil_subject = typed_subjects.len() == 1
+            && typed_subjects
+                .first()
+                .is_some_and(|first| first.type_().is_nil());
+
+        let case_used_like_if =
+            has_a_guard && (all_patterns_are_discards || has_a_single_nil_subject);
+
         typed_subjects
             .iter()
             .filter_map(|subject| check_subject_for_redundant_match(subject, case_used_like_if))
             .for_each(|warning| self.problems.warning(warning));
+
+        // If the case is used like an if and it has a single nil subject we
+        // want to raise a warning on explicit matches on Nil, prompting to
+        // rewrite those as `_`.
+        if case_used_like_if && has_a_single_nil_subject {
+            for clause in &typed_clauses {
+                for alternative in clause.patterns() {
+                    let Some(first_subject) = alternative.first() else {
+                        continue;
+                    };
+                    if first_subject.is_nil() {
+                        self.problems
+                            .warning(Warning::NilPatternInCaseUsedLikeAnIf {
+                                location: first_subject.location(),
+                            });
+                    }
+                }
+            }
+        }
 
         TypedExpr::Case {
             location,
@@ -2491,31 +2717,13 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                         .suggest_modules(module_alias, Imported::Value(label.clone())),
                 })?;
 
-            let constructor = match module.values.get(&label) {
-                Some(constructor) if constructor.publicity.is_importable() => constructor,
-                // If the value belongs to current package, but isn't importable,
-                // then we produce error message about usage of private value.
-                Some(_) if self.environment.current_package == module.package => {
-                    return Err(Error::PrivateValueUse {
-                        location: select_location,
-                        name: label.clone(),
-                        module_name: module.name.clone(),
-                    });
-                }
-                // Otherwise, the value either doesn't exist or is from another
-                // module, where we do not want to expose information, we produce
-                // error message about usage of unknown value.
-                Some(_) | None => {
-                    return Err(Error::UnknownModuleValue {
-                        location: select_location,
-                        name: label.clone(),
-                        module_name: module.name.clone(),
-                        value_constructors: module.public_value_names(),
-                        type_with_same_name: module.get_importable_type(&label).is_some(),
-                        context: ModuleValueUsageContext::UnqualifiedImport,
-                    });
-                }
-            };
+            let current_package = &self.environment.current_package;
+            let constructor = resolve_module_constructor(
+                module,
+                label.clone(),
+                select_location,
+                current_package.clone(),
+            )?;
 
             // Emit a warning if the value being used is deprecated.
             if let Deprecation::Deprecated { message } = &constructor.deprecation {
@@ -2594,25 +2802,13 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
         })
     }
 
-    pub(crate) fn infer_known_record_access(
-        &mut self,
-        record_type: Arc<Type>,
-        record_location: SrcSpan,
-        usage: FieldAccessUsage,
-        location: SrcSpan,
-        label: EcoString,
-    ) -> Result<RecordAccessor, Error> {
-        if record_type.is_unbound() {
-            return Err(Error::RecordAccessUnknownType {
-                location: record_location,
-            });
-        }
-
-        let unknown_field = |fields| {
-            self.unknown_field_error(fields, record_type.clone(), location, label.clone(), usage)
-        };
-        let (accessors_map, variant_accessors) = match collapse_links(record_type.clone()).as_ref()
-        {
+    /// The fields a record type has, and the fields its inferred variant has.
+    /// Returns `None` if the type can't have fields.
+    fn record_accessors(
+        &self,
+        record_type: &Arc<Type>,
+    ) -> Option<(&AccessorsMap, &HashMap<EcoString, RecordAccessor>)> {
+        match collapse_links(record_type.clone()).as_ref() {
             // A type in the current module which may have fields
             Type::Named {
                 module,
@@ -2650,11 +2846,30 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                 }),
 
             // Non-named types do not have fields
-            Type::Fn { .. } | Type::Var { .. } | Type::Tuple { .. } => {
-                return Err(unknown_field(vec![]));
-            }
+            Type::Fn { .. } | Type::Var { .. } | Type::Tuple { .. } => None,
         }
-        .ok_or_else(|| unknown_field(vec![]))?;
+    }
+
+    pub(crate) fn infer_known_record_access(
+        &mut self,
+        record_type: Arc<Type>,
+        record_location: SrcSpan,
+        usage: FieldAccessUsage,
+        location: SrcSpan,
+        label: EcoString,
+    ) -> Result<RecordAccessor, Error> {
+        if record_type.is_unbound() {
+            return Err(Error::RecordAccessUnknownType {
+                location: record_location,
+            });
+        }
+
+        let unknown_field = |fields| {
+            self.unknown_field_error(fields, record_type.clone(), location, label.clone(), usage)
+        };
+        let (accessors_map, variant_accessors) = self
+            .record_accessors(&record_type)
+            .ok_or_else(|| unknown_field(vec![]))?;
 
         let RecordAccessor {
             index,
@@ -3022,7 +3237,7 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                     type_: type_.clone(),
                 };
 
-                unify(variant.arg_type(index), type_.clone()).map_err(|error| {
+                unify(variant.arg_type(index), type_).map_err(|error| {
                     convert_incompatible_fields_error(error, RecordField::Unlabelled(index))
                 })?;
 
@@ -3280,18 +3495,13 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                     .references
                     .register_module_reference_by_alias(module_name.clone());
 
-                module
-                    .values
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| Error::UnknownModuleValue {
-                        location: *location,
-                        module_name: module_name.clone(),
-                        name: name.clone(),
-                        value_constructors: module.public_value_names(),
-                        type_with_same_name: module.get_importable_type(name).is_some(),
-                        context: ModuleValueUsageContext::ModuleAccess,
-                    })?
+                resolve_module_constructor(
+                    module,
+                    name.clone(),
+                    *location,
+                    self.environment.current_package.clone(),
+                )
+                .cloned()?
             }
         };
 
@@ -3463,7 +3673,7 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                     location: *location,
                     name: name.clone(),
                     variables: self.environment.local_value_names(),
-                    discarded_location: self
+                    discarded_locations: self
                         .environment
                         .discarded_names
                         .get(&eco_format!("_{name}"))
@@ -3732,6 +3942,14 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
                     // known to be a valid function we can make sure that there's
                     // no labelled arguments if it doesn't actually have a field map.
                     None if fun.is_invalid() => Ok(()),
+
+                    // If the expr being called is not a fun, we should not
+                    // attach an error that complains about a labelled argument
+                    // unless the fun's type is unbound, in which case it could
+                    // still be an actual function.
+                    // The value not being a function is reported below when
+                    // matching the type.
+                    None if !fun.type_().is_fun() && !fun.type_().is_unbound() => Ok(()),
                     None if fun.is_record_constructor_function() => assert_no_labelled_arguments(
                         &arguments,
                         UnexpectedLabelledArgKind::RecordConstructorArgument,
@@ -4457,6 +4675,53 @@ impl<'a, 'b> ExprTyper<'a, 'b> {
     }
 }
 
+/// Given the module a constructor should come from and the name of the
+/// constructor, this returns it.
+///
+/// This will return an error if the value cannot be imported.
+///
+pub(crate) fn resolve_module_constructor(
+    // This is the module we've inferred the constructor must come from.
+    module: &ModuleInterface,
+    // This is the name of the constructor we're trying to use.
+    // In `wibble.Wobble` (qualified) and `Wobble` (unqualified) it's "Wobble".
+    constructors_name: EcoString,
+    // This covers the expression accessing the module's constructor:
+    //
+    // ```gleam
+    //   wibble.Wobble
+    // //^^^^^^^^^^^^^ This if we're using a qualified value
+    //   Wobble
+    // //^^^^^^ Or just the value if it's unqualified
+    // ```
+    location: SrcSpan,
+    // The name of the package the code is in. This is used to provide better
+    // error messages for constructors that are defined by the same package.
+    current_package: EcoString,
+) -> Result<&ValueConstructor, Error> {
+    match module.values.get(&constructors_name) {
+        Some(constructor) if constructor.publicity.is_importable() => Ok(constructor),
+        // If the value belongs to current package, but isn't importable,
+        // then we produce an error message about usage of a private value.
+        Some(_) if current_package == module.package => Err(Error::PrivateValueUse {
+            module_name: module.name.clone(),
+            name: constructors_name.clone(),
+            location,
+        }),
+        // Otherwise, the value either doesn't exist or is from another
+        // module, where we do not want to expose information, we produce
+        // error message about usage of unknown value.
+        Some(_) | None => Err(Error::UnknownModuleValue {
+            location,
+            type_with_same_name: module.get_importable_type(&constructors_name).is_some(),
+            name: constructors_name,
+            module_name: module.name.clone(),
+            value_constructors: module.public_value_names(),
+            context: ModuleValueUsageContext::ModuleAccess,
+        }),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FunctionTypeMatch {
     /// The types the arguments of the function are expected to have.
@@ -4970,6 +5235,32 @@ enum StaticComparison {
     CantTell,
 }
 
+/// Compares each pair of expressions: the result is only `CertainlyEqual` if
+/// every pair is.
+fn static_compare_all<'a>(
+    pairs: impl IntoIterator<Item = (&'a TypedExpr, &'a TypedExpr)>,
+) -> StaticComparison {
+    let mut comparison = StaticComparison::CertainlyEqual;
+    for (one, other) in pairs {
+        match static_compare(one, other) {
+            StaticComparison::CertainlyEqual => (),
+            // If we can tell any of the arguments are never going to
+            // be the same then we can short circuit and be sure
+            // that the two variants are not the same as well!
+            StaticComparison::CertainlyDifferent => {
+                return StaticComparison::CertainlyDifferent;
+            }
+            // If we can't compare two of the arguments then there's
+            // nothing we can tell at compile time. Notice how we
+            // don't short circuit here: we still want to go over all
+            // the other arguments because we might find two that are
+            // certainly going to be different!
+            StaticComparison::CantTell => comparison = StaticComparison::CantTell,
+        }
+    }
+    comparison
+}
+
 fn static_compare(one: &TypedExpr, other: &TypedExpr) -> StaticComparison {
     if one.is_record_constructor_function() && other.is_record_constructor_function() {
         return StaticComparison::CantTell;
@@ -5093,17 +5384,7 @@ fn static_compare(one: &TypedExpr, other: &TypedExpr) -> StaticComparison {
                 return StaticComparison::CertainlyDifferent;
             }
 
-            let mut comparison = StaticComparison::CertainlyEqual;
-            for (one, other) in elements_one.iter().zip(elements_other.iter()) {
-                match static_compare(one, other) {
-                    StaticComparison::CertainlyEqual => (),
-                    StaticComparison::CertainlyDifferent => {
-                        return StaticComparison::CertainlyDifferent;
-                    }
-                    StaticComparison::CantTell => comparison = StaticComparison::CantTell,
-                }
-            }
-            comparison
+            static_compare_all(elements_one.iter().zip(elements_other))
         }
 
         (
@@ -5115,19 +5396,7 @@ fn static_compare(one: &TypedExpr, other: &TypedExpr) -> StaticComparison {
                 elements: elements_other,
                 ..
             },
-        ) => {
-            let mut comparison = StaticComparison::CertainlyEqual;
-            for (one, other) in elements_one.iter().zip(elements_other.iter()) {
-                match static_compare(one, other) {
-                    StaticComparison::CertainlyEqual => (),
-                    StaticComparison::CertainlyDifferent => {
-                        return StaticComparison::CertainlyDifferent;
-                    }
-                    StaticComparison::CantTell => comparison = StaticComparison::CantTell,
-                }
-            }
-            comparison
-        }
+        ) => static_compare_all(elements_one.iter().zip(elements_other)),
 
         (
             TypedExpr::ModuleSelect {
@@ -5171,27 +5440,12 @@ fn static_compare(one: &TypedExpr, other: &TypedExpr) -> StaticComparison {
             }
 
             // Otherwise we need to check their arguments pairwise:
-            (Some(_), Some(_)) => {
-                let mut comparison = StaticComparison::CertainlyEqual;
-                for (one, other) in arguments_one.iter().zip(arguments_other.iter()) {
-                    match static_compare(&one.value, &other.value) {
-                        StaticComparison::CertainlyEqual => (),
-                        // If we can tell any of the arguments are never going to
-                        // be the same then we can short circuit and be sure
-                        // that the two variants are not the same as well!
-                        StaticComparison::CertainlyDifferent => {
-                            return StaticComparison::CertainlyDifferent;
-                        }
-                        // If we can't compare two of the arguments then there's
-                        // nothing we can tell at compile time. Notice how we
-                        // don't short circuit here: we still want to go over all
-                        // the other arguments because we might find two that are
-                        // certainly going to be different!
-                        StaticComparison::CantTell => comparison = StaticComparison::CantTell,
-                    }
-                }
-                comparison
-            }
+            (Some(_), Some(_)) => static_compare_all(
+                arguments_one
+                    .iter()
+                    .zip(arguments_other)
+                    .map(|(one, other)| (&one.value, &other.value)),
+            ),
         },
 
         // If we're building two variants with a different index then we can

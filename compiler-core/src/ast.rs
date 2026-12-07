@@ -124,6 +124,55 @@ pub struct TypedDefinitions {
     pub functions: Vec<TypedFunction>,
 }
 
+impl TypedDefinitions {
+    /// Returns an iterator of definitions, excluding imports.
+    /// This function is useful for performing code actions on local definitions.
+    /// For example, it is used for automatically generating a missing type definition.
+    pub fn iter_definitions<'a>(&'a self) -> impl Iterator<Item = TypedDefinition<'a>> {
+        let constants = self.constants.iter().map(TypedDefinition::Constant);
+
+        let functions = self.functions.iter().map(TypedDefinition::Function);
+
+        let custom_types = self.custom_types.iter().map(TypedDefinition::CustomType);
+
+        let type_aliases = self.type_aliases.iter().map(TypedDefinition::TypeAlias);
+
+        constants
+            .chain(functions)
+            .chain(custom_types)
+            .chain(type_aliases)
+    }
+}
+
+/// Contains a reference to a typed definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedDefinition<'a> {
+    Constant(&'a TypedModuleConstant),
+    CustomType(&'a TypedCustomType),
+    TypeAlias(&'a TypedTypeAlias),
+    Function(&'a TypedFunction),
+}
+
+impl<'a> TypedDefinition<'a> {
+    pub const fn publicity(&self) -> Publicity {
+        match self {
+            TypedDefinition::Constant(constant) => constant.publicity,
+            TypedDefinition::CustomType(custom_type) => custom_type.publicity,
+            TypedDefinition::TypeAlias(type_alias) => type_alias.publicity,
+            TypedDefinition::Function(function) => function.publicity,
+        }
+    }
+
+    pub fn full_location(&self) -> SrcSpan {
+        match self {
+            TypedDefinition::Constant(module_constant) => module_constant.location,
+            TypedDefinition::CustomType(custom_type) => custom_type.full_location(),
+            TypedDefinition::TypeAlias(type_alias) => type_alias.location,
+            TypedDefinition::Function(function) => function.full_location(),
+        }
+    }
+}
+
 /// The `@target(erlang)` and `@target(javascript)` attributes can be used to
 /// mark a definition as only being for a specific target.
 ///
@@ -212,6 +261,12 @@ pub struct Arg<T> {
     pub location: SrcSpan,
     pub annotation: Option<TypeAst>,
     pub type_: T,
+}
+
+impl<A> HasLocation for Arg<A> {
+    fn location(&self) -> SrcSpan {
+        self.location
+    }
 }
 
 impl HasType for Arg<Arc<Type>> {
@@ -337,6 +392,12 @@ pub struct RecordConstructorArg<T> {
     pub location: SrcSpan,
     pub type_: T,
     pub doc: Option<(u32, EcoString)>,
+}
+
+impl<A> HasLocation for RecordConstructorArg<A> {
+    fn location(&self) -> SrcSpan {
+        self.location
+    }
 }
 
 impl<T: PartialEq> RecordConstructorArg<T> {
@@ -490,8 +551,8 @@ pub enum TypeAst {
     Hole(TypeAstHole),
 }
 
-impl TypeAst {
-    pub fn location(&self) -> SrcSpan {
+impl HasLocation for TypeAst {
+    fn location(&self) -> SrcSpan {
         match self {
             TypeAst::Fn(TypeAstFn { location, .. })
             | TypeAst::Var(TypeAstVar { location, .. })
@@ -500,7 +561,9 @@ impl TypeAst {
             | TypeAst::Constructor(TypeAstConstructor { location, .. }) => *location,
         }
     }
+}
 
+impl TypeAst {
     pub fn is_logically_equal(&self, other: &TypeAst) -> bool {
         match self {
             TypeAst::Constructor(TypeAstConstructor {
@@ -1429,7 +1492,7 @@ pub enum OperatorKind {
     BooleanLogic,
     Equality,
     IntComparison,
-    FLoatComparison,
+    FloatComparison,
     IntMath,
     FloatMath,
     StringConcatenation,
@@ -1505,7 +1568,7 @@ impl BinOp {
                 OperatorKind::IntComparison
             }
             Self::LtFloat | Self::LtEqFloat | Self::GtEqFloat | Self::GtFloat => {
-                OperatorKind::FLoatComparison
+                OperatorKind::FloatComparison
             }
             Self::AddInt | Self::SubInt | Self::MultInt | Self::RemainderInt | Self::DivInt => {
                 OperatorKind::IntMath
@@ -2016,7 +2079,7 @@ where
         if self.uses_label_shorthand() {
             LabelSyntax::Shorthand
         } else {
-            LabelSyntax::Longhand
+            LabelSyntax::Argument
         }
     }
 }
@@ -2072,7 +2135,7 @@ impl<A: HasLocation> RecordUpdateArg<A> {
         if self.uses_label_shorthand() {
             LabelSyntax::Shorthand
         } else {
-            LabelSyntax::Longhand
+            LabelSyntax::Argument
         }
     }
 }
@@ -3321,6 +3384,25 @@ impl TypedPattern {
             (Pattern::Invalid { .. }, _) => false,
         }
     }
+
+    pub(crate) fn is_nil(&self) -> bool {
+        match self {
+            Pattern::Assign { pattern, .. } => pattern.is_nil(),
+            Pattern::Int { .. }
+            | Pattern::Float { .. }
+            | Pattern::String { .. }
+            | Pattern::Variable { .. }
+            | Pattern::BitArraySize { .. }
+            | Pattern::Discard { .. }
+            | Pattern::List { .. }
+            | Pattern::Tuple { .. }
+            | Pattern::BitArray { .. }
+            | Pattern::StringPrefix { .. }
+            | Pattern::Invalid { .. } => false,
+
+            Pattern::Constructor { type_, .. } => type_.is_nil(),
+        }
+    }
 }
 
 /// A variable bound inside a pattern.
@@ -3342,6 +3424,17 @@ pub enum BoundVariableName {
     },
     /// Any other variable name.
     Regular { name: EcoString },
+    /// A variable brought into scope using `as name`.
+    PatternAlias {
+        name: EcoString,
+        /// This points to the end of the pattern on the left hand side of the
+        /// alias:
+        /// ```gleam
+        /// [1, 2] as wobble
+        ///      ^ This position here
+        /// ```
+        pattern_end: u32,
+    },
 }
 
 impl BoundVariable {
@@ -3349,7 +3442,8 @@ impl BoundVariable {
         match &self.name {
             BoundVariableName::ShorthandLabel { name }
             | BoundVariableName::ListTail { name, .. }
-            | BoundVariableName::Regular { name } => name.clone(),
+            | BoundVariableName::Regular { name }
+            | BoundVariableName::PatternAlias { name, .. } => name.clone(),
         }
     }
 }
@@ -3622,7 +3716,10 @@ impl TypedPattern {
                 location,
             } => {
                 variables.push(BoundVariable {
-                    name: BoundVariableName::Regular { name: name.clone() },
+                    name: BoundVariableName::PatternAlias {
+                        name: name.clone(),
+                        pattern_end: pattern.location().end,
+                    },
                     location: *location,
                     type_: pattern.type_(),
                 });
@@ -4533,6 +4630,12 @@ pub struct UseAssignment<TypeT> {
     pub location: SrcSpan,
     pub pattern: Pattern<TypeT>,
     pub annotation: Option<TypeAst>,
+}
+
+impl<A> HasLocation for UseAssignment<A> {
+    fn location(&self) -> SrcSpan {
+        self.location
+    }
 }
 
 impl TypedUse {

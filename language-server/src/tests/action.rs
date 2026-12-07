@@ -209,10 +209,12 @@ const DISCARD_UNUSED_VARIABLE: &str = "Discard unused variable";
 const ADD_EXTRA_PARENTHESES: &str = "Add extra parentheses";
 const CONVERT_TO_DOCUMENTATION_COMMENT: &str = "Convert to documentation comment";
 const CONVERT_TO_REGULAR_COMMENT: &str = "Convert to regular comment";
+const REMOVE_REDUNDANT_LIST_PREPEND: &str = "Remove redundant list prepend";
 
 fn generate_variant_message(type_name: &str) -> String {
     format!("Generate `{type_name}` variant")
 }
+const EXTRACT_RECORD: &str = "Extract record";
 
 macro_rules! assert_code_action {
     ($title:expr, $code:literal, $range_selector:expr $(,)?) => {
@@ -2790,9 +2792,8 @@ pub fn main() {
 }
 
 #[test]
-#[should_panic(expected = "No action with the given title")]
 fn test_assign_unused_result_inside_block() {
-    assert_code_action!(
+    assert_no_code_actions!(
         ASSIGN_UNUSED_RESULT,
         r#"
 pub fn main() {
@@ -2824,9 +2825,8 @@ pub fn main() {
 }
 
 #[test]
-#[should_panic(expected = "No action with the given title")]
 fn test_assign_unused_result_not_on_return_value() {
-    assert_code_action!(
+    assert_no_code_actions!(
         ASSIGN_UNUSED_RESULT,
         r#"
 pub fn main() {
@@ -2839,9 +2839,8 @@ pub fn main() {
 }
 
 #[test]
-#[should_panic(expected = "No action with the given title")]
 fn test_assign_unused_result_not_on_return_value_in_block() {
-    assert_code_action!(
+    assert_no_code_actions!(
         ASSIGN_UNUSED_RESULT,
         r#"
 pub fn main() {
@@ -5173,6 +5172,58 @@ const zero = Result(0, None)
         TestProject::for_source(src)
             .add_hex_module("option", "pub type Option(v) { Some(v) None }"),
         find_position_of("None").nth_occurrence(2).to_selection(),
+    );
+}
+
+#[test]
+fn test_unqualified_to_qualified_value_import_hovering_import() {
+    let src = "import option.{type Option, Some}
+
+pub fn go() -> Option(Int) {
+  Some(1)
+}";
+    assert_code_action!(
+        "Remove unqualified import of Some",
+        TestProject::for_source(src)
+            .add_hex_module("option", "pub type Option(a) { Some(a) None }"),
+        find_position_of("Some").to_selection()
+    );
+}
+
+#[test]
+fn test_unqualified_to_qualified_type_import_hovering_import() {
+    let src = "import option.{type Option, None}
+
+pub fn go() -> Option(a) {
+  None
+}";
+    assert_code_action!(
+        "Remove unqualified import of Option",
+        TestProject::for_source(src)
+            .add_hex_module("option", "pub type Option(a) { Some(a) None }"),
+        find_position_of("type Option").to_selection()
+    );
+}
+
+#[test]
+fn test_unqualified_to_qualified_unused_value_import_hovering_import() {
+    let src = "import option.{Some}";
+    assert_code_action!(
+        "Remove unqualified import of Some",
+        TestProject::for_source(src)
+            .add_hex_module("option", "pub type Option(a) { Some(a) None }"),
+        find_position_of("Some").to_selection()
+    );
+}
+
+#[test]
+fn test_unqualified_to_qualified_unused_type_import_hovering_import() {
+    let src = "import option.{type Option}";
+    assert_code_action!(
+        "Remove unqualified import of Option",
+        TestProject::for_source(src)
+            .add_hex_module("option", "pub type Option(a) { Some(a) None }"),
+        find_position_of("type Option").to_selection()
     );
 }
 
@@ -8892,6 +8943,41 @@ type Wibble {
 }
 
 #[test]
+fn generate_type_works_for_unknown_type_in_alias() {
+    assert_code_action!(
+        GENERATE_TYPE,
+        "
+type Wibble = Wobble
+",
+        find_position_of("Wobble").to_selection()
+    );
+}
+
+#[test]
+fn generate_type_works_for_unknown_type_in_custom_type() {
+    assert_code_action!(
+        GENERATE_TYPE,
+        "
+type Wibble {
+  Wibble(Wobble)
+}
+",
+        find_position_of("Wobble").to_selection()
+    );
+}
+
+#[test]
+fn generate_type_works_for_unknown_type_in_constant() {
+    assert_code_action!(
+        GENERATE_TYPE,
+        "
+const wibble: Wobble = todo
+",
+        find_position_of("Wobble").to_selection()
+    );
+}
+
+#[test]
 fn generate_type_works_for_unknown_type_in_argument_annotation() {
     assert_code_action!(
         GENERATE_TYPE,
@@ -8945,6 +9031,35 @@ pub fn main() {
 }
 ",
         find_position_of("main").to_selection()
+    );
+}
+
+#[test]
+fn generate_type_puts_type_before_a_doc_comment_of_the_preceding_function() {
+    assert_code_action!(
+        GENERATE_TYPE,
+        "
+/// Some doc comment for the function
+pub fn main() {
+  let x: Wobble = todo
+}
+",
+        find_position_of("Wobble").to_selection()
+    );
+}
+
+#[test]
+fn generate_type_puts_type_before_a_doc_comment_of_the_preceding_function_even_with_whitespace() {
+    assert_code_action!(
+        GENERATE_TYPE,
+        "
+/// Some doc comment for the function
+
+pub fn main() {
+  let x: Wobble = todo
+}
+",
+        find_position_of("Wobble").to_selection()
     );
 }
 
@@ -10114,6 +10229,114 @@ fn convert_to_pipe_with_sum_adds_no_braces() {
         "
 pub fn main() {
   wibble(1 + 1, waa)
+}
+",
+        find_position_of("wibble").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_of_a_record_access_does_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  wibble(waa).wobble
+}
+",
+        find_position_of("wibble").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_deep_inside_record_access_does_not_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  wibble(woo(waa)).field
+}
+",
+        find_position_of("waa").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_of_a_tuple_access_does_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  wibble(waa).1
+}
+
+fn wibble(_) -> #(_, _) {}
+",
+        find_position_of("wibble").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_deep_inside_tuple_access_does_not_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  wibble(woo(waa)).1
+}
+
+fn wibble(_) -> #(_, _) {}
+",
+        find_position_of("waa").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_on_the_left_of_binop_does_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  wibble(waa) * 1
+}
+",
+        find_position_of("wibble").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_deep_on_the_left_of_binop_does_not_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  wibble(woo(waa)) * 1
+}
+",
+        find_position_of("waa").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_deep_on_the_right_of_binop_does_not_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  1 * wibble(woo(waa))
+}
+",
+        find_position_of("waa").to_selection()
+    );
+}
+
+#[test]
+fn convert_to_pipe_on_the_right_of_binop_does_add_outer_braces() {
+    assert_code_action!(
+        CONVERT_TO_PIPE,
+        "
+pub fn main() {
+  \"hello, \" <> wibble(waa)
 }
 ",
         find_position_of("wibble").to_selection()
@@ -12789,6 +13012,33 @@ pub fn main() {
 }
 
 #[test]
+fn extract_function_selecting_space_in_between_let_and_value_does_not_extract_assignment() {
+    assert_code_action!(
+        EXTRACT_FUNCTION,
+        r#"
+pub fn main() {
+  let basically_pi =
+    echo 3.15
+}
+"#,
+        find_position_of("    echo 3.15").select_until(find_position_of("5"))
+    );
+}
+
+#[test]
+fn extract_function_selecting_space_in_between_let_and_value_does_not_extract_assignment_2() {
+    assert_code_action!(
+        EXTRACT_FUNCTION,
+        r#"
+pub fn main() {
+  let basically_pi = echo 3.15
+}
+"#,
+        find_position_of(" echo 3.15").select_until(find_position_of("5"))
+    );
+}
+
+#[test]
 fn no_extract_function_selecting_multiple_case_branches() {
     assert_no_code_actions!(
         EXTRACT_FUNCTION,
@@ -13004,6 +13254,24 @@ fn wibble(_) { 1 }
 fn wobble(_) { 1.0 }
 "#,
         find_position_of("wibble").select_until(find_position_of("wobble"))
+    );
+}
+
+#[test]
+fn extract_argument_inside_pipeline_step() {
+    assert_code_action!(
+        EXTRACT_FUNCTION,
+        r#"
+pub fn main() {
+  1
+  |> wibble(fn(value, _message) { value + 1 })
+  |> wobble
+}
+
+fn wibble(value, f) { f(value, Nil) }
+fn wobble(_) { 1.0 }
+"#,
+        find_position_of("fn(value").select_until(find_position_of("})").under_char(')'))
     );
 }
 
@@ -13521,6 +13789,81 @@ fn merge_case_branch_with_complex_bodies_4() {
 }
 
 #[test]
+fn merge_case_branch_can_merge_clauses_with_different_variables_discarding_them() {
+    assert_code_action!(
+        MERGE_CASE_BRANCHES,
+        r#"pub fn go(n: List(Int)) {
+  case n {
+    [a, b] -> todo
+    [c] -> todo
+    _ -> 10
+  }
+}"#,
+        find_position_of("a, b").select_until(find_position_of("c]"))
+    );
+}
+
+#[test]
+fn merge_case_branch_can_merge_clauses_with_different_variables_discarding_them_2() {
+    assert_code_action!(
+        MERGE_CASE_BRANCHES,
+        r#"pub fn go(wibble) {
+  case wibble {
+    Wibble(int, b) -> todo
+    Wobble(a:, b:) -> todo
+    b -> todo
+  }
+}
+
+type Wibble {
+  Wibble(Int, Wibble)
+  Wobble(a: Int, b: Wibble)
+  Woo
+}
+"#,
+        find_position_of("Wibble").select_until(find_position_of("b -> todo"))
+    );
+}
+
+#[test]
+fn merge_case_branch_can_merge_clauses_with_different_variables_discarding_them_3() {
+    assert_code_action!(
+        MERGE_CASE_BRANCHES,
+        r#"pub fn go(wibbles) {
+  case wibbles {
+    [Wibble(int, b), c, ..rest] -> todo
+    [Wobble(a:, b:)] -> todo
+    rest -> todo
+  }
+}
+
+type Wibble {
+  Wibble(Int, Wibble)
+  Wobble(a: Int, b: Wibble)
+  Woo
+}
+"#,
+        find_position_of("Wibble").select_until(find_position_of("rest -> todo"))
+    );
+}
+
+#[test]
+fn merge_case_branch_can_merge_clauses_with_different_variables_discarding_them_4() {
+    assert_code_action!(
+        MERGE_CASE_BRANCHES,
+        r#"pub fn go(n) {
+  case n {
+    1 as some_alias_that_is_removed -> todo
+    2 -> todo
+    _ -> todo
+  }
+}
+"#,
+        find_position_of("1 as").select_until(find_position_of("_ -> todo"))
+    );
+}
+
+#[test]
 fn merge_case_branch_will_not_merge_branches_with_guards() {
     assert_no_code_actions!(
         MERGE_CASE_BRANCHES,
@@ -13532,21 +13875,6 @@ fn merge_case_branch_will_not_merge_branches_with_guards() {
   }
   }"#,
         find_position_of("1").select_until(find_position_of("2"))
-    );
-}
-
-#[test]
-fn merge_case_branch_will_not_merge_branches_defining_different_variables() {
-    assert_no_code_actions!(
-        MERGE_CASE_BRANCHES,
-        r#"pub fn go(result: Result(Int, Int)) {
-  case result {
-    Ok(value) -> todo
-    Error(error) -> todo
-    _ -> todo
-  }
-  }"#,
-        find_position_of("Ok").select_until(find_position_of("error"))
     );
 }
 
@@ -13613,8 +13941,8 @@ fn merge_case_branch_works_with_existing_alternative_patterns() {
 }
 
 #[test]
-fn merge_case_branch_does_not_merge_branches_with_variables_with_same_name_and_different_types() {
-    assert_no_code_actions!(
+fn merge_case_branch_ignores_variables_with_different_type_when_merging_branches() {
+    assert_code_action!(
         MERGE_CASE_BRANCHES,
         r#"pub fn go(result: Result(Int, String)) {
   case result {
@@ -16290,5 +16618,333 @@ pub fn wibble() -> woo.Wibble {
 }"
         ),
         find_position_of("Wobble").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_variable() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "pub fn main() {
+  let wibble = [1]
+  let wobble = [..wibble]
+}",
+        find_position_of("..wibble").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_variable_literal() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "pub fn main() {
+  let wibble = [..[1]]
+}",
+        find_position_of("..[1]").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_const() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "const wibble = [1]
+const wobble = [..wibble]",
+        find_position_of("..wibble").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_const_literal() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "const wobble = [..[1]]",
+        find_position_of("..[1]").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_const_literal_whitespace() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "const wobble = [  ..    [   1   ]   ]",
+        find_position_of("1").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_empty() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "const wibble = [..[]]",
+        find_position_of("..").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_many_nested() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "const wibble = [1, 2]
+const wobble = [..[..wibble]]",
+        find_position_of("..wibble").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_intermittent_nested_outer() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "const wibble = [..[..[1, 2, ..[]]]]",
+        find_position_of("[..[").to_selection()
+    );
+}
+
+#[test]
+fn remove_redundant_list_prepend_intermittent_nested_inner() {
+    assert_code_action!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "const wibble = [..[..[1, 2, ..[]]]]",
+        find_position_of("..[]").to_selection()
+    );
+}
+
+// This is already covered by the formatter
+#[test]
+fn no_remove_redundant_list_prepend_pattern_case() {
+    assert_no_code_actions!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "pub fn main {
+  case [1, 2] {
+    [one] -> todo
+    [..many] -> todo
+  }
+}",
+        find_position_of("[..many]").to_selection()
+    );
+}
+
+#[test]
+fn no_remove_list_prepend_has_items() {
+    assert_no_code_actions!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "pub fn main {
+  let wibble = [1, 2]
+  let wobble = [1, 2, ..wibble]
+}",
+        find_position_of("..wibble").to_selection()
+    );
+}
+
+#[test]
+fn no_remove_list_prepend_no_prepend() {
+    assert_no_code_actions!(
+        REMOVE_REDUNDANT_LIST_PREPEND,
+        "pub fn main {
+  let wibble = [1, 2]
+}",
+        find_position_of("[1, 2]").to_selection()
+    );
+}
+
+#[test]
+fn undiscard_variable_on_discarded_argument() {
+    assert_code_action!(
+        "Change `_x` to `x`",
+        "
+pub fn main(_x) {
+  x
+}",
+        find_position_of("_x").to_selection()
+    );
+}
+
+#[test]
+fn undiscard_variable_on_used_value() {
+    assert_code_action!(
+        "Change `_x` to `x`",
+        "
+pub fn main(_x) {
+  x
+}",
+        find_position_of("x").nth_occurrence(2).to_selection()
+    );
+}
+
+#[test]
+fn undiscard_variable_with_multiple_patterns() {
+    assert_code_action!(
+        "Change `_x` to `x`",
+        "
+pub fn main(_x, y) {
+  case y {
+    [_x] | [_, _x, ..] | _x -> x
+    _ -> todo
+  }
+}",
+        find_position_of("-> x").under_last_char().to_selection()
+    );
+}
+
+#[test]
+fn extract_record() {
+    assert_code_action!(
+        EXTRACT_RECORD,
+        "
+pub type NewsPost {
+  NewsPost(
+    title: String,
+    subtitle: String,
+    author_name: String,
+    author_url: String,
+  )
+}
+",
+        find_position_of("author_name")
+            .select_until(find_position_of("author_url: String,").under_char(','))
+    );
+}
+
+#[test]
+fn extract_record_with_function_referencing_field() {
+    assert_code_action!(
+        EXTRACT_RECORD,
+        r#"
+pub type NewsPost {
+  NewsPost(
+    title: String,
+    subtitle: String,
+    author_name: String,
+    author_url: String,
+  )
+}
+
+pub fn display_post(post: NewsPost) -> String {
+  post.title <> " - " <> post.author_name
+}
+"#,
+        find_position_of("author_name")
+            .select_until(find_position_of("author_url: String,").under_char(','))
+    );
+}
+
+#[test]
+fn extract_record_with_multi_word_fields() {
+    assert_code_action!(
+        EXTRACT_RECORD,
+        r#"
+pub type NewsPost {
+  NewsPost(
+    title: String,
+    subtitle: String,
+    author_first_name: String,
+    author_last_name: String,
+    author_url: String,
+  )
+}
+
+pub fn display_post(post: NewsPost) -> String {
+  post.title <> " - " <> post.author_last_name <> ", " <> post.author_first_name
+}
+"#,
+        find_position_of("author_first_name")
+            .select_until(find_position_of("author_url: String,").under_char(','))
+    );
+}
+
+#[test]
+fn extract_record_with_multi_word_shared_prefix() {
+    assert_code_action!(
+        EXTRACT_RECORD,
+        r#"
+pub type City {
+  City(
+    name: String,
+    population: Int,
+    train_station_name: String,
+    train_station_code: String,
+  )
+}
+
+pub fn info(city: City) -> String {
+  city.name
+  <> " has train station "
+  <> city.train_station_name
+  <> " - "
+  <> city.train_station_code
+}
+"#,
+        find_position_of("train_station_name")
+            .select_until(find_position_of("train_station_code: String,").under_char(','))
+    );
+}
+
+#[test]
+fn extract_record_with_no_shared_prefix() {
+    assert_code_action!(
+        EXTRACT_RECORD,
+        r#"
+pub type City {
+  City(
+    name: String,
+    population: Int,
+    train_station: String,
+    station_code: String,
+  )
+}
+
+pub fn info(city: City) -> String {
+  city.name
+  <> " has train station "
+  <> city.train_station
+  <> " - "
+  <> city.station_code
+}
+"#,
+        find_position_of("train_station")
+            .select_until(find_position_of("station_code: String,").under_char(','))
+    );
+}
+
+#[test]
+fn extract_record_with_whole_field_shared_prefix() {
+    assert_code_action!(
+        EXTRACT_RECORD,
+        r#"
+pub type City {
+  City(
+    name: String,
+    population: Int,
+    population_density: Float,
+  )
+}
+
+pub fn info(city: City) -> #(Int, Float) {
+  #(city.population, city.population_density)
+}
+"#,
+        find_position_of("population")
+            .select_until(find_position_of("population_density: Float,").under_char(','))
+    );
+}
+
+#[test]
+fn extract_record_with_non_word_shared_prefix() {
+    // Ensure it doesn't pick up `cop` as a shared prefix, since it's not a
+    // full word
+    assert_code_action!(
+        EXTRACT_RECORD,
+        r#"
+pub type Book {
+  Book(
+    name: String,
+    author: String,
+    copies_sold: Int,
+    copyright_year: Int,
+  )
+}
+"#,
+        find_position_of("copies_sold")
+            .select_until(find_position_of("copyright_year: Int,").under_char(','))
     );
 }

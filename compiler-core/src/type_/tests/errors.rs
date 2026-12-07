@@ -625,6 +625,11 @@ fn tuple_index_not_a_tuple_unbound() {
 }
 
 #[test]
+fn tuple_index_is_fault_tolerant_and_shows_error_inside_accessed_expression() {
+    assert_error!("{ 1 + wibble(2) }.0");
+}
+
+#[test]
 fn unknown_accessed_type() {
     assert_error!("fn(a) { a.field }");
 }
@@ -3286,6 +3291,51 @@ pub fn go() {
     );
 }
 
+#[test]
+fn discarded_argument_suggestion_is_given_for_alternative_patterns() {
+    assert_module_error!(
+        "
+pub fn main(y) {
+  case y {
+    [_x] | [_, _x] | _x -> x
+    _ -> todo
+  }
+}
+"
+    );
+}
+
+#[test]
+fn discarded_argument_suggestion_only_points_to_closest_discarded_values() {
+    assert_module_error!(
+        "
+pub fn main(_x, y) {
+//          ^^ This should have no label pointing to it!
+  case y {
+    [_x] | [_, _x] | _x -> x
+    _ -> todo
+  }
+}
+"
+    );
+}
+
+#[test]
+fn discarded_argument_suggestion_only_points_to_closest_discarded_values_2() {
+    assert_module_error!(
+        "
+pub fn main(y) {
+  case y {
+    _x -> todo
+//  ^^ This should have no label pointing to it!
+    [_x] | [_, _x] | _x -> x
+    _ -> todo
+  }
+}
+"
+    );
+}
+
 // https://github.com/gleam-lang/gleam/issues/4693
 #[test]
 fn pattern_with_incorrect_arity() {
@@ -3522,6 +3572,102 @@ pub type Type {
 pub fn go(value: Type) {
   case value {}
 }"
+    );
+}
+
+#[test]
+fn constants_cannot_use_opaque_type_constructor_from_module_in_the_same_package() {
+    assert_module_error!(
+        ("wibble", "pub opaque type Wibble { Wobble(Int) }"),
+        "import wibble
+
+pub const woo = wibble.Wobble(1)
+"
+    );
+}
+
+#[test]
+fn constants_cannot_use_opaque_type_constructor_from_module_from_a_dependency() {
+    assert_module_error!(
+        (
+            "another_package",
+            "wibble",
+            "pub opaque type Wibble { Wobble(Int) }"
+        ),
+        "import wibble
+
+pub const woo = wibble.Wobble(1)
+"
+    );
+}
+
+#[test]
+fn constants_cannot_reference_private_functions_from_other_module_in_the_same_package() {
+    assert_module_error!(
+        ("wibble", "fn private() { 2 }"),
+        "import wibble
+
+pub const woo = wibble.private
+"
+    );
+}
+
+#[test]
+fn constants_cannot_reference_private_functions_from_other_module_in_different_package() {
+    assert_module_error!(
+        ("another_package", "wibble", "fn private() { 2 }"),
+        "import wibble
+
+pub const woo = wibble.private
+"
+    );
+}
+
+#[test]
+fn constants_cannot_reference_private_constructor_from_other_module_in_the_same_package() {
+    assert_module_error!(
+        ("wibble", "type Wibble { Wobble }"),
+        "import wibble
+
+pub const woo = wibble.Wobble
+"
+    );
+}
+
+#[test]
+fn constants_cannot_reference_private_constructor_from_other_module_in_different_package() {
+    assert_module_error!(
+        ("another_package", "wibble", "type Wibble { Wobble }"),
+        "import wibble
+
+pub const woo = wibble.Wobble
+"
+    );
+}
+
+#[test]
+fn constants_cannot_reference_opaque_constructor_from_other_module_in_the_same_package() {
+    assert_module_error!(
+        ("wibble", "pub opaque type Wibble { Wobble }"),
+        "import wibble
+
+pub const woo = wibble.Wobble
+"
+    );
+}
+
+#[test]
+fn constants_cannot_reference_opaque_constructor_from_other_module_in_different_package() {
+    assert_module_error!(
+        (
+            "another_package",
+            "wibble",
+            "pub opaque type Wibble { Wobble }"
+        ),
+        "import wibble
+
+pub const woo = wibble.Wobble
+"
     );
 }
 
@@ -4608,6 +4754,60 @@ type Wibble {
 
 const a = Wibble(wibble: 0)
 const b = Wibble(..a, wobble: 8)
+"
+    );
+}
+
+#[test]
+fn value_that_is_not_a_function_does_not_produce_error_for_labelled_args() {
+    assert_module_error!(
+        "
+pub fn main() {
+  let wibble = 1
+  wibble(wobble: 1)
+}
+"
+    );
+}
+
+#[test]
+fn value_with_unbound_type_still_produces_error_for_labelled_args() {
+    // At this call site, we don't know the type of `wibble` yet, so it could
+    // still be a function.
+    // We should expect a labelled argument error on the label here!
+    assert_module_error!(
+        "
+pub fn go(wibble) {
+  wibble(wobble: 1)
+}
+"
+    );
+}
+
+#[test]
+fn constant_constructor_with_no_fields_does_not_produce_error_for_labelled_args() {
+    assert_module_error!(
+        "
+pub type Wibble {
+  Wibble
+}
+
+pub const wibble = Wibble(wobble: 1)
+"
+    );
+}
+
+#[test]
+fn constant_constructor_with_fields_still_produces_error_for_labelled_args() {
+    // `Wibble` is a function here, so the label is the only thing wrong and
+    // we do want an error for it.
+    assert_module_error!(
+        "
+pub type Wibble {
+  Wibble(Int)
+}
+
+pub const wibble = Wibble(wobble: 1)
 "
     );
 }

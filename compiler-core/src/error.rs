@@ -10,6 +10,7 @@ use crate::derivation_tree::DerivationTreePrinter;
 use crate::diagnostic::{Diagnostic, ExtraLabel, Label, Location};
 
 use crate::parse::error::ParseErrorDetails;
+use crate::requirement;
 use crate::strings::{to_snake_case, to_upper_camel_case};
 use crate::type_::collapse_links;
 use crate::type_::error::{
@@ -33,7 +34,6 @@ use std::io::Write as IoWrite;
 use std::path::PathBuf;
 use std::sync::Arc;
 use termcolor::Buffer;
-use thiserror::Error;
 use vec1::Vec1;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -78,8 +78,7 @@ pub struct DefinedModuleOrigin {
 }
 
 /// A module for which type checking failed.
-#[derive(Debug, Eq, PartialEq, Error, Clone)]
-#[error("type checking failed")]
+#[derive(Debug, Eq, PartialEq, Clone)]
 pub struct FailedModule {
     pub path: Utf8PathBuf,
     pub src: EcoString,
@@ -87,8 +86,7 @@ pub struct FailedModule {
     pub names: Box<Names>,
 }
 
-#[derive(Debug, Eq, PartialEq, Error, Clone)]
-#[error("module couldn't be analysed")]
+#[derive(Debug, Eq, PartialEq, Clone)]
 pub struct SkippedModule {
     pub path: Utf8PathBuf,
     pub code: EcoString,
@@ -126,16 +124,14 @@ impl SkipReason {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Error, Clone)]
+#[derive(Debug, Eq, PartialEq, Clone)]
 pub enum Error {
-    #[error("failed to parse Gleam source code")]
     Parse {
         path: Utf8PathBuf,
         src: EcoString,
         error: Box<crate::parse::error::ParseError>,
     },
 
-    #[error("type checking failed")]
     Type {
         /// All the modules that were skipped because they depend (directly or
         /// indirectly) on some other module that has an error.
@@ -145,46 +141,42 @@ pub enum Error {
         failed_modules: HashMap<EcoString, FailedModule>,
     },
 
-    #[error("unknown import {import}")]
     UnknownImport {
         import: EcoString,
         // Boxed to prevent this variant from being overly large
         details: Box<UnknownImportDetails>,
     },
 
-    #[error("duplicate module {module}")]
     DuplicateModule {
         module: Name,
         first: DefinedModuleOrigin,
         second: DefinedModuleOrigin,
     },
 
-    #[error("duplicate source file {file}")]
-    DuplicateSourceFile { file: String },
+    DuplicateSourceFile {
+        file: String,
+    },
 
-    #[error("duplicate native Erlang module {module}")]
     DuplicateNativeErlangModule {
         module: Name,
         first: Utf8PathBuf,
         second: Utf8PathBuf,
     },
 
-    #[error("gleam module {module} clashes with native file of same name")]
     ClashingGleamModuleAndNativeFileName {
         module: Name,
         gleam_file: Utf8PathBuf,
         native_file: Utf8PathBuf,
     },
 
-    #[error("cyclical module imports")]
     ImportCycle {
         modules: Vec1<(EcoString, ImportCycleLocationDetails)>,
     },
 
-    #[error("cyclical package dependencies")]
-    PackageCycle { packages: Vec<EcoString> },
+    PackageCycle {
+        packages: Vec<EcoString>,
+    },
 
-    #[error("{action:?} {path:?} failed: {cause:?}")]
     FileIo {
         kind: FileKind,
         action: FileIoAction,
@@ -192,277 +184,300 @@ pub enum Error {
         cause: FileIoCause,
     },
 
-    #[error("Non Utf-8 Path: {path}")]
-    NonUtf8Path { path: PathBuf },
+    NonUtf8Path {
+        path: PathBuf,
+    },
 
-    #[error("{error}")]
-    GitInitialization { error: String },
+    GitInitialization {
+        error: Box<Self>,
+    },
 
-    #[error("Failed to send LSP message: {error}")]
-    LspMessageSendFailed { error: String },
+    LspMessageSendFailed {
+        error: String,
+    },
 
-    #[error("Failed to receive LSP message: {error}")]
-    LspMessageReceiveFailed { error: String },
+    LspMessageReceiveFailed {
+        error: String,
+    },
 
-    #[error("io operation failed")]
     StandardIo {
         action: StandardIoAction,
         err: Option<std::io::ErrorKind>,
     },
 
-    #[error("source code incorrectly formatted")]
-    Format { problem_files: Vec<Unformatted> },
+    Format {
+        problem_files: Vec<Unformatted>,
+    },
 
-    #[error("Hex error: {0}")]
     Hex(String),
 
-    #[error("{error}")]
-    ExpandTar { error: String },
+    ExpandTar {
+        error: String,
+    },
 
-    #[error("{err}")]
-    AddTar { path: Utf8PathBuf, err: String },
+    AddTar {
+        path: Utf8PathBuf,
+        err: String,
+    },
 
-    #[error("{0}")]
     TarFinish(String),
 
-    #[error("{error}")]
-    ZipAdd { path: String, error: String },
+    ZipAdd {
+        path: String,
+        error: String,
+    },
 
-    #[error("{0}")]
     ZipFinish(String),
 
-    #[error("{0}")]
     Gzip(String),
 
-    #[error("shell program `{program}` not found")]
-    ShellProgramNotFound { program: String, os: OS },
+    ShellProgramNotFound {
+        program: String,
+        os: OS,
+    },
 
-    #[error("shell program `{program}` failed")]
     ShellCommand {
         program: String,
         reason: ShellCommandFailureReason,
     },
 
-    #[error("{name} is not a valid project name")]
     InvalidProjectName {
         name: String,
         reason: InvalidProjectNameReason,
     },
 
-    #[error("{module} is not a valid module name")]
-    InvalidModuleName { module: String },
+    InvalidModuleName {
+        module: String,
+    },
 
-    #[error("{module} is not module")]
     ModuleDoesNotExist {
         module: EcoString,
         suggestion: Option<EcoString>,
     },
 
-    #[error("{module} does not have a main function")]
-    ModuleDoesNotHaveMainFunction { module: EcoString, origin: Origin },
+    ModuleDoesNotHaveMainFunction {
+        module: EcoString,
+        origin: Origin,
+    },
 
-    #[error("{module} does not have a public main function")]
-    MainFunctionIsPrivate { module: EcoString },
+    MainFunctionIsPrivate {
+        module: EcoString,
+    },
 
-    #[error("{module}'s main function has the wrong arity so it can not be run")]
-    MainFunctionHasWrongArity { module: EcoString, arity: usize },
+    MainFunctionHasWrongArity {
+        module: EcoString,
+        arity: usize,
+    },
 
-    #[error("{module}'s main function does not support the current target")]
-    MainFunctionDoesNotSupportTarget { module: EcoString, target: Target },
+    MainFunctionDoesNotSupportTarget {
+        module: EcoString,
+        target: Target,
+    },
 
-    #[error("{input} is not a valid version. {error}")]
-    InvalidVersionFormat { input: String, error: String },
+    InvalidVersionFormat {
+        reason: requirement::InvalidVersionFormat,
+    },
 
-    #[error("incompatible locked version. {error}")]
-    IncompatibleLockedVersion { error: String },
+    IncompatibleLockedVersion {
+        error: String,
+    },
 
-    #[error("project root already exists")]
-    ProjectRootAlreadyExist { path: String },
+    ProjectRootAlreadyExist {
+        path: String,
+    },
 
-    #[error("File(s) already exist in {}",
-file_names.iter().map(|x| x.as_str()).join(", "))]
-    OutputFilesAlreadyExist { file_names: Vec<Utf8PathBuf> },
+    OutputFilesAlreadyExist {
+        file_names: Vec<Utf8PathBuf>,
+    },
 
-    #[error("Invalid package names: {}", packages.iter().join(", "))]
     RemovedPackageNamesInvalid {
         packages: Vec<String>,
         dependencies: Vec<EcoString>,
     },
 
-    #[error("Packages not exist: {}", packages.iter().join(", "))]
-    RemovedPackagesNotExist { packages: Vec<String> },
+    RemovedPackagesNotExist {
+        packages: Vec<String>,
+    },
 
-    #[error("Packages to update not exist: {}", packages.iter().join(", "))]
-    PackagesToUpdateNotExist { packages: Vec<EcoString> },
+    PackagesToUpdateNotExist {
+        packages: Vec<EcoString>,
+    },
 
-    #[error("unable to find project root")]
-    UnableToFindProjectRoot { path: String },
+    UnableToFindProjectRoot {
+        path: String,
+    },
 
-    #[error("gleam.toml version {toml_ver} does not match .app version {app_ver}")]
-    VersionDoesNotMatch { toml_ver: String, app_ver: String },
+    VersionDoesNotMatch {
+        toml_ver: String,
+        app_ver: String,
+    },
 
-    #[error("warnings are not permitted")]
-    ForbiddenWarnings { count: usize },
+    ForbiddenWarnings {
+        count: usize,
+    },
 
-    #[error("Invalid runtime for target {target:?}: {invalid_runtime:?}")]
     InvalidRuntime {
         target: Target,
         invalid_runtime: Runtime,
     },
 
-    #[error("package downloading failed: {error}")]
-    DownloadPackageError {
-        package_name: String,
-        package_version: String,
+    FailedToDownloadPackageVersionFromHex {
+        name: String,
+        version: String,
         error: String,
     },
 
-    #[error("{0}")]
     Http(String),
 
-    #[error("Failed to create canonical path for package {0}")]
     DependencyCanonicalizationFailed(String),
 
-    #[error("Could not find versions that satisfy dependency requirements")]
     DependencyResolutionNoSolution {
         root_package_name: EcoString,
         derivation_tree: Box<NeverEqual<ResolutionFailure>>,
     },
 
-    #[error("Dependency resolution failed: {0}")]
-    DependencyResolutionError(String),
+    DependencyResolutionError {
+        reason: DependencyResolutionFailureReason,
+    },
 
-    #[error("The package {0} is listed in dependencies and dev_dependencies")]
     DuplicateDependency(EcoString),
 
-    #[error("Expected package {expected} at path {path} but found {found} instead")]
     WrongDependencyProvided {
         path: Utf8PathBuf,
         expected: String,
         found: String,
     },
 
-    #[error("The package {package} is provided multiple times, as {source_1} and {source_2}")]
     ProvidedDependencyConflict {
         package: String,
         source_1: String,
         source_2: String,
     },
 
-    #[error("The path {path} does not exist in the git repository {repo} for package {package}")]
     GitDependencyPathNotFound {
         package: String,
         path: String,
         repo: String,
     },
 
-    #[error("The package was missing required fields for publishing")]
     MissingHexPublishFields {
         description_missing: bool,
         licence_missing: bool,
     },
 
-    #[error("Dependency {package:?} has not been published to Hex")]
-    PublishNonHexDependencies { package: String },
+    PublishNonHexDependencies {
+        package: String,
+    },
 
-    #[error("The package {package} uses unsupported build tools {build_tools:?}")]
     UnsupportedBuildTool {
         package: String,
         build_tools: Vec<EcoString>,
     },
 
-    #[error("Opening docs at {path} failed: {error}")]
-    FailedToOpenDocs { path: Utf8PathBuf, error: String },
+    FailedToOpenDocs {
+        path: Utf8PathBuf,
+        error: String,
+    },
 
-    #[error(
-        "The package {package} requires a Gleam version satisfying \
-{required_version} and you are using v{gleam_version}"
-    )]
     IncompatibleCompilerVersion {
         package: String,
         required_version: String,
         gleam_version: String,
     },
 
-    #[error("The --javascript-prelude flag must be given when compiling to JavaScript")]
     JavaScriptPreludeRequired,
 
-    #[error("The modules {unfinished:?} contain todo expressions and so cannot be published")]
-    CannotPublishTodo { unfinished: Vec<EcoString> },
+    CannotPublishTodo {
+        unfinished: Vec<EcoString>,
+    },
 
-    #[error("The modules {unfinished:?} contain todo expressions and so cannot be published")]
-    CannotPublishEcho { unfinished: Vec<EcoString> },
+    CannotPublishEcho {
+        unfinished: Vec<EcoString>,
+    },
 
-    #[error(
-        "The modules {unfinished:?} contain internal types in their public API so cannot be published"
-    )]
-    CannotPublishLeakedInternalType { unfinished: Vec<EcoString> },
+    CannotPublishLeakedInternalType {
+        unfinished: Vec<EcoString>,
+    },
 
-    #[error("The modules {unfinished:?} are empty and so cannot be published")]
-    CannotPublishEmptyModules { unfinished: Vec<EcoString> },
+    CannotPublishEmptyModules {
+        unfinished: Vec<EcoString>,
+    },
 
-    #[error("Publishing packages with an invalid README is not permitted")]
-    CannotPublishWithInvalidReadme { reason: InvalidReadmeReason },
+    CannotPublishWithInvalidReadme {
+        reason: InvalidReadmeReason,
+    },
 
-    #[error("Publishing packages to reserve names is not permitted")]
     HexPackageSquatting,
 
-    #[error("The package includes the default main function so cannot be published")]
-    CannotPublishWithDefaultMain { package_name: EcoString },
+    CannotPublishWithDefaultMain {
+        package_name: EcoString,
+    },
 
-    #[error("Corrupt manifest.toml")]
     CorruptManifest,
 
-    #[error("The Gleam module {path} would overwrite the Erlang module {name}")]
-    GleamModuleWouldOverwriteStandardErlangModule { name: EcoString, path: Utf8PathBuf },
+    GleamModuleWouldOverwriteStandardErlangModule {
+        name: EcoString,
+        path: Utf8PathBuf,
+    },
 
-    #[error("Version already published")]
-    HexPublishReplaceRequired { version: String },
+    HexPublishReplaceRequired {
+        version: String,
+    },
 
-    #[error("Insufficient permissions to publish {name} {version}")]
-    HexPublishAccessDenied { name: String, version: String },
+    HexPublishAccessDenied {
+        name: String,
+        version: String,
+    },
 
-    #[error("The gleam version constraint is wrong and so cannot be published")]
     CannotPublishWrongVersion {
         minimum_required_version: SmallVersion,
         wrongfully_allowed_version: SmallVersion,
     },
 
-    #[error("Failed to encrypt local Hex API key")]
-    FailedToEncryptLocalHexApiKey { detail: String },
+    FailedToEncryptLocalHexApiKey {
+        detail: String,
+    },
 
-    #[error("Failed to decrypt local Hex API key")]
     FailedToDecryptLocalHexApiKey,
 
-    #[error("Cannot add a package with the same name as a dependency")]
-    CannotAddSelfAsDependency { name: EcoString },
+    CannotAddSelfAsDependency {
+        name: EcoString,
+    },
 
-    #[error("Hex session revoked")]
     HexSessionRevoked,
 
-    #[error("Incorrect Hex one-time-password")]
     IncorrectHexOneTimePassword,
 
-    #[error("{path} could not be added to the tarball as it is outside the project root")]
-    TarPathOutsideOfProjectRoot { path: Utf8PathBuf },
+    TarPathOutsideOfProjectRoot {
+        path: Utf8PathBuf,
+    },
 
-    #[error("could not create temp file: {error}")]
-    CouldNotCreateTempFile { error: String },
+    CouldNotCreateTempFile {
+        error: String,
+    },
 
     /// This happens when we try adding some packages as regular dependencies
     /// (gleam add wibble wobble ...) but those are already listed in the dev
     /// dependencies of the project!
-    #[error("these packages are already dev dependencies: {packages:?}")]
-    AddedDependenciesAreAlreadyDevDependencies { packages: Vec<EcoString> },
+    AddedDependenciesAreAlreadyDevDependencies {
+        packages: Vec<EcoString>,
+    },
 
     /// This happens when we try adding some packages as dev dependencies
     /// (gleam add wibble wobble ... --dev) but those are already listed in the
     /// dependencies of the project!
-    #[error("these packages are already dependencies: {packages:?}")]
-    AddedDevDependenciesAreAlreadyDependencies { packages: Vec<EcoString> },
+    AddedDevDependenciesAreAlreadyDependencies {
+        packages: Vec<EcoString>,
+    },
 
-    #[error("the documentation page {path} is outside the package directory")]
-    DocumentationPageOutsidePackage { path: Utf8PathBuf },
+    DocumentationPageOutsidePackage {
+        path: Utf8PathBuf,
+    },
+
+    CouldNotFindPackageVersionInHexRepo {
+        package: EcoString,
+        version: Version,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
@@ -550,11 +565,78 @@ pub enum ShellCommandFailureReason {
     ShellCommandError(String),
 }
 
+#[derive(Debug, Eq, PartialEq, Clone)]
+pub enum DependencyResolutionFailureReason {
+    ErrorRetrievingDependencies {
+        /// The package whose dependencies couldn't be retrieved.
+        package: String,
+        /// The version of the package whose dependencies couldn't be retrieved.
+        version: crate::dependency::Presence,
+        /// The reason the dependencies couldn't be retrieved.
+        reason: Box<Error>,
+    },
+    ErrorChoosingVersion {
+        /// The package for which an error choosing versions happened.
+        package: String,
+        /// The reason why we couldn't pick a version for the package.
+        reason: Box<Error>,
+    },
+    ErrorFetchingPackage {
+        /// The reason a package couldn't be fetched.
+        reason: Box<Error>,
+    },
+    /// This happens when the signed registry metadata for the given package did
+    /// not include the given version.
+    MissingSignedVersion { package: String, version: Version },
+    /// This happens when the signed registry metadata for the given package and
+    /// version does not include a checksum.
+    MissingSignedChecksum { package: String, version: Version },
+}
+
+impl DependencyResolutionFailureReason {
+    pub fn summarise(&self) -> EcoString {
+        match self {
+            DependencyResolutionFailureReason::ErrorRetrievingDependencies {
+                package,
+                version,
+                reason,
+            } => eco_format!(
+                "An error occurred while trying to retrieve dependencies of {package}@{version}: {}",
+                reason.summarise()
+            ),
+            DependencyResolutionFailureReason::ErrorChoosingVersion { package, reason } => {
+                eco_format!(
+                    "An error occurred while choosing the version of {package}: {}",
+                    reason.summarise()
+                )
+            }
+            DependencyResolutionFailureReason::ErrorFetchingPackage { reason } => {
+                reason.summarise()
+            }
+            DependencyResolutionFailureReason::MissingSignedVersion { package, version } => {
+                eco_format!(
+                    "The signed registry metadata for {package} did not \
+include the release {version}"
+                )
+            }
+            DependencyResolutionFailureReason::MissingSignedChecksum { package, version } => {
+                eco_format!(
+                    "The signed registry metadata for {package}@{version} did not \
+        include a checksum"
+                )
+            }
+        }
+    }
+}
+
 impl Error {
-    pub fn http<E>(error: E) -> Error
-    where
-        E: std::error::Error,
-    {
+    /// An Http error that happened because of a `reqwest::Error` error.
+    pub fn http_reqwest_error(error: reqwest::Error) -> Error {
+        Self::Http(error.to_string())
+    }
+
+    /// A generic Http error that happened because of a `http::Error` error.
+    pub fn http_error(error: http::Error) -> Error {
         Self::Http(error.to_string())
     }
 
@@ -578,7 +660,7 @@ impl Error {
             | hexpm::ApiError::LateDeletion
             | hexpm::ApiError::OAuthTimeout
             | hexpm::ApiError::OAuthAccessDenied
-            | hexpm::ApiError::ExpiredToken => Self::Hex(error.to_string()),
+            | hexpm::ApiError::ExpiredToken => Self::Hex(error.summarise()),
 
             hexpm::ApiError::OAuthRefreshTokenRejected => Self::HexSessionRevoked,
 
@@ -618,19 +700,26 @@ impl Error {
                 package,
                 version,
                 source,
-            } => Self::DependencyResolutionError(format!(
-                "An error occurred while trying to retrieve dependencies of {package}@{version}: {source}",
-            )),
+            } => Self::DependencyResolutionError {
+                reason: DependencyResolutionFailureReason::ErrorRetrievingDependencies {
+                    package,
+                    version,
+                    reason: Box::new(source.0),
+                },
+            },
 
             ResolutionError::ErrorChoosingVersion { package, source } => {
-                Self::DependencyResolutionError(format!(
-                    "An error occurred while choosing the version of {package}: {source}",
-                ))
+                Self::DependencyResolutionError {
+                    reason: DependencyResolutionFailureReason::ErrorChoosingVersion {
+                        package,
+                        reason: Box::new(source.0),
+                    },
+                }
             }
 
-            ResolutionError::ErrorInShouldCancel(err) => Self::DependencyResolutionError(format!(
-                "Dependency resolution was cancelled. {err}"
-            )),
+            ResolutionError::ErrorInShouldCancel(_) => {
+                unreachable!("should_cancel is not implemented, so resolution should not time out")
+            }
         }
     }
 
@@ -2051,7 +2140,8 @@ with `gleam hex authenticate`."
                 let text = format!(
                     "An error occurred while trying make a git repository for this project:
 
-    {error}"
+    {}",
+                    error.summarise()
                 );
                 vec![Diagnostic {
                     title: "Failed to initialize git repository".into(),
@@ -2108,7 +2198,7 @@ Is your editor still running and connected to the language server?"
                 .collect_vec(),
 
             Error::Parse { path, src, error } => {
-                let location = if error.error == ParseErrorType::UnexpectedEof {
+                let location = if *error.error == ParseErrorType::UnexpectedEof {
                     SrcSpan {
                         start: (src.len() - 1) as u32,
                         end: (src.len() - 1) as u32,
@@ -2285,9 +2375,9 @@ Fix the warnings and try again."
                 }]
             }
 
-            Error::DownloadPackageError {
-                package_name,
-                package_version,
+            Error::FailedToDownloadPackageVersionFromHex {
+                name: package_name,
+                version: package_version,
                 error,
             } => {
                 let text = format!(
@@ -2321,7 +2411,9 @@ The error from the HTTP client was:
                 }]
             }
 
-            Error::InvalidVersionFormat { input, error } => {
+            Error::InvalidVersionFormat {
+                reason: requirement::InvalidVersionFormat { input, error },
+            } => {
                 let text = format!(
                     "I was unable to parse the version \"{input}\".
 The error from the parser was:
@@ -2365,9 +2457,9 @@ manifest.toml and a version range specified in gleam.toml:
                 }]
             }
 
-            Error::DependencyResolutionError(error) => vec![Diagnostic {
+            Error::DependencyResolutionError { reason } => vec![Diagnostic {
                 title: "Dependency resolution failed".into(),
-                text: wrap(error),
+                text: wrap(&reason.summarise()),
                 hint: None,
                 location: None,
                 level: Level::Error,
@@ -2747,6 +2839,236 @@ All documentation pages files must be inside the package itself."
                     location: None,
                     hint: None,
                 }]
+            }
+
+            Error::CouldNotFindPackageVersionInHexRepo { package, version } => vec![Diagnostic {
+                title: "Package version not found".into(),
+                text: wrap_format!(
+                    "Version {version} of the package {package} could \
+not be found in the Hex package repository."
+                ),
+                hint: Some("Run 'gleam hex authenticate' to log in again.".into()),
+                level: Level::Error,
+                location: None,
+            }],
+        }
+    }
+
+    /// Turns the error into a brief summary suitable to be imbedded inside
+    /// other error messages.
+    pub fn summarise(&self) -> EcoString {
+        match self {
+            Error::Parse { .. } => "failed to parse Gleam source code".into(),
+            Error::Type { .. } => "type checking failed".into(),
+            Error::UnknownImport { import, .. } => eco_format!("unknown import {import}"),
+            Error::DuplicateModule { module, .. } => eco_format!("duplicate module {module}"),
+            Error::DuplicateSourceFile { file } => eco_format!("duplicate source file {file}"),
+            Error::DuplicateNativeErlangModule { module, .. } => {
+                eco_format!("duplicate native Erlang module {module}")
+            }
+            Error::ClashingGleamModuleAndNativeFileName { module, .. } => {
+                eco_format!("gleam module {module} clashes with native file of same name")
+            }
+            Error::ImportCycle { .. } => "cyclical module imports".into(),
+            Error::PackageCycle { .. } => "cyclical package dependencies".into(),
+            Error::FileIo {
+                action,
+                path,
+                cause,
+                ..
+            } => eco_format!("{action:?} {path:?} failed: {cause:?}"),
+            Error::NonUtf8Path { path } => eco_format!("Non Utf-8 Path: {}", path.display()),
+            Error::GitInitialization { error } => error.summarise(),
+            Error::LspMessageSendFailed { error } => {
+                eco_format!("Failed to send LSP message: {error}")
+            }
+            Error::LspMessageReceiveFailed { error } => {
+                eco_format!("Failed to receive LSP message: {error}")
+            }
+            Error::StandardIo { .. } => "io operation failed".into(),
+            Error::Format { .. } => "source code incorrectly formatted".into(),
+            Error::Hex(error) => eco_format!("Hex error: {error}"),
+            Error::ExpandTar { error } => EcoString::from(error.to_string()),
+            Error::AddTar { err, .. } => EcoString::from(err.to_string()),
+            Error::TarFinish(error) => EcoString::from(error.to_string()),
+            Error::ZipAdd { error, .. } => EcoString::from(error.to_string()),
+            Error::ZipFinish(error) => EcoString::from(error.to_string()),
+            Error::Gzip(error) => EcoString::from(error.to_string()),
+            Error::ShellProgramNotFound { program, .. } => {
+                eco_format!("shell program `{program}` not found")
+            }
+            Error::ShellCommand { program, .. } => eco_format!("shell program `{program}` failed"),
+            Error::InvalidProjectName { name, .. } => {
+                eco_format!("{name} is not a valid project name")
+            }
+            Error::InvalidModuleName { module } => {
+                eco_format!("{module} is not a valid module name")
+            }
+            Error::ModuleDoesNotExist { module, .. } => eco_format!("{module} is not module"),
+            Error::ModuleDoesNotHaveMainFunction { module, .. } => {
+                eco_format!("{module} does not have a main function")
+            }
+            Error::MainFunctionIsPrivate { module } => {
+                eco_format!("{module} does not have a public main function")
+            }
+            Error::MainFunctionHasWrongArity { module, .. } => {
+                eco_format!("{module}'s main function has the wrong arity so it can not be run")
+            }
+            Error::MainFunctionDoesNotSupportTarget { module, .. } => {
+                eco_format!("{module}'s main function does not support the current target")
+            }
+            Error::InvalidVersionFormat { reason } => reason.summarise(),
+            Error::IncompatibleLockedVersion { error } => {
+                eco_format!("incompatible locked version. {error}")
+            }
+            Error::ProjectRootAlreadyExist { .. } => "project root already exists".into(),
+            Error::OutputFilesAlreadyExist { file_names } => eco_format!(
+                "File(s) already exist in {}",
+                file_names.iter().map(|x| x.as_str()).join(", ")
+            ),
+            Error::RemovedPackageNamesInvalid { packages, .. } => {
+                eco_format!("Invalid package names: {}", packages.iter().join(", "))
+            }
+            Error::RemovedPackagesNotExist { packages } => {
+                eco_format!("Packages not exist: {}", packages.iter().join(", "))
+            }
+            Error::PackagesToUpdateNotExist { packages } => eco_format!(
+                "Packages to update not exist: {}",
+                packages.iter().join(", ")
+            ),
+            Error::UnableToFindProjectRoot { .. } => "unable to find project root".into(),
+            Error::VersionDoesNotMatch { toml_ver, app_ver } => {
+                eco_format!("gleam.toml version {toml_ver} does not match .app version {app_ver}")
+            }
+            Error::ForbiddenWarnings { .. } => "warnings are not permitted".into(),
+            Error::InvalidRuntime {
+                target,
+                invalid_runtime,
+            } => eco_format!("Invalid runtime for target {target:?}: {invalid_runtime:?}"),
+            Error::FailedToDownloadPackageVersionFromHex {
+                name,
+                version,
+                error,
+            } => eco_format!("failed to download {name}@{version} from Hex: {error}"),
+            Error::Http(error) => EcoString::from(error),
+            Error::DependencyCanonicalizationFailed(error) => {
+                eco_format!("Failed to create canonical path for package {error}")
+            }
+            Error::DependencyResolutionNoSolution { .. } => {
+                "Could not find versions that satisfy dependency requirements".into()
+            }
+            Error::DependencyResolutionError { reason } => {
+                eco_format!("Dependency resolution failed: {}", reason.summarise())
+            }
+            Error::DuplicateDependency(package) => {
+                eco_format!("The package {package} is listed in dependencies and dev_dependencies")
+            }
+            Error::WrongDependencyProvided {
+                path,
+                expected,
+                found,
+            } => {
+                eco_format!("Expected package {expected} at path {path} but found {found} instead")
+            }
+            Error::ProvidedDependencyConflict {
+                package,
+                source_1,
+                source_2,
+            } => eco_format!(
+                "The package {package} is provided multiple times, as {source_1} and {source_2}"
+            ),
+            Error::GitDependencyPathNotFound {
+                package,
+                path,
+                repo,
+            } => eco_format!(
+                "The path {path} does not exist in the git repository {repo} for package {package}"
+            ),
+            Error::MissingHexPublishFields { .. } => {
+                "The package was missing required fields for publishing".into()
+            }
+            Error::PublishNonHexDependencies { package } => {
+                eco_format!("Dependency {package:?} has not been published to Hex")
+            }
+            Error::UnsupportedBuildTool {
+                package,
+                build_tools,
+            } => eco_format!("The package {package} uses unsupported build tools {build_tools:?}"),
+            Error::FailedToOpenDocs { path, error } => {
+                eco_format!("Opening docs at {path} failed: {error}")
+            }
+            Error::IncompatibleCompilerVersion {
+                package,
+                required_version,
+                gleam_version,
+            } => eco_format!(
+                "The package {package} requires a Gleam version satisfying \
+{required_version} and you are using v{gleam_version}"
+            ),
+            Error::JavaScriptPreludeRequired => {
+                "The --javascript-prelude flag must be given when compiling to JavaScript".into()
+            }
+            Error::CannotPublishTodo { unfinished } => eco_format!(
+                "The modules {unfinished:?} contain todo expressions and so \
+cannot be published"
+            ),
+            Error::CannotPublishEcho { unfinished } => eco_format!(
+                "The modules {unfinished:?} contain todo expressions and so \
+cannot be published"
+            ),
+            Error::CannotPublishLeakedInternalType { unfinished } => eco_format!(
+                "The modules {unfinished:?} contain internal types in their \
+public API so cannot be published"
+            ),
+            Error::CannotPublishEmptyModules { unfinished } => {
+                eco_format!("The modules {unfinished:?} are empty and so cannot be published")
+            }
+            Error::CannotPublishWithInvalidReadme { .. } => {
+                "Publishing packages with an invalid README is not permitted".into()
+            }
+            Error::HexPackageSquatting => {
+                "Publishing packages to reserve names is not permitted".into()
+            }
+            Error::CannotPublishWithDefaultMain { .. } => {
+                "The package includes the default main function so cannot be published".into()
+            }
+            Error::CorruptManifest => "Corrupt manifest.toml".into(),
+            Error::GleamModuleWouldOverwriteStandardErlangModule { name, path } => {
+                eco_format!("The Gleam module {path} would overwrite the Erlang module {name}")
+            }
+            Error::HexPublishReplaceRequired { .. } => "Version already published".into(),
+            Error::HexPublishAccessDenied { name, version } => {
+                eco_format!("Insufficient permissions to publish {name} {version}")
+            }
+            Error::CannotPublishWrongVersion { .. } => {
+                "The gleam version constraint is wrong and so cannot be published".into()
+            }
+            Error::FailedToEncryptLocalHexApiKey { .. } => {
+                "Failed to encrypt local Hex API key".into()
+            }
+            Error::FailedToDecryptLocalHexApiKey => "Failed to decrypt local Hex API key".into(),
+            Error::CannotAddSelfAsDependency { .. } => {
+                "Cannot add a package with the same name as a dependency".into()
+            }
+            Error::HexSessionRevoked => "Hex session revoked".into(),
+            Error::IncorrectHexOneTimePassword => "Incorrect Hex one-time-password".into(),
+            Error::TarPathOutsideOfProjectRoot { path } => eco_format!(
+                "{path} could not be added to the tarball as it is outside the project root"
+            ),
+            Error::CouldNotCreateTempFile { error } => {
+                eco_format!("could not create temp file: {error}")
+            }
+            Error::AddedDependenciesAreAlreadyDevDependencies { packages } => {
+                eco_format!("these packages are already dev dependencies: {packages:?}")
+            }
+            Error::AddedDevDependenciesAreAlreadyDependencies { packages } => {
+                eco_format!("these packages are already dependencies: {packages:?}")
+            }
+            Error::DocumentationPageOutsidePackage { path } => {
+                eco_format!("the documentation page {path} is outside the package directory")
+            }
+            Error::CouldNotFindPackageVersionInHexRepo { package, version } => {
+                eco_format!("could not find {package}@{version} in the Hex repo")
             }
         }
     }
@@ -3444,7 +3766,7 @@ But function expects:
             };
             let text = wrap_format!(
                 "`{name}` requires {expected} \
-but {given} where provided."
+but {given} were provided."
             );
             Diagnostic {
                 title: "Incorrect arity".into(),
@@ -3533,13 +3855,13 @@ being used as a type constructor."
             }
         }
 
-        TypeError::UnnecessarySpreadOperator { location, arity } => {
+        TypeError::RecordUpdateWithoutChanges { location, arity } => {
             let text = wrap_format!(
                 "This record has {arity} fields and you have already \
 assigned variables to all of them."
             );
             Diagnostic {
-                title: "Unnecessary spread operator".into(),
+                title: "Record update without changes".into(),
                 text,
                 hint: None,
                 level: Level::Error,
@@ -3724,14 +4046,33 @@ but no type in scope with that name."
         TypeError::UnknownVariable {
             location,
             variables,
-            discarded_location,
+            discarded_locations,
             name,
             type_with_name_in_scope,
             possible_modules,
         } => {
             let title = String::from("Unknown variable");
 
-            if let Some(ignored_location) = discarded_location {
+            if let Some(discarded_locations) = discarded_locations {
+                let mut extra_labels = Vec::with_capacity(discarded_locations.len());
+                for (i, label) in discarded_locations.iter().enumerate() {
+                    // If there's more than a label (this happens if we're
+                    // dealing with alternative patterns) we only want to add
+                    // some text to the last one!
+                    let is_last = i == discarded_locations.len() - 1;
+                    extra_labels.push(ExtraLabel {
+                        src_info: None,
+                        label: Label {
+                            span: *label,
+                            text: if is_last {
+                                Some("This value is discarded".into())
+                            } else {
+                                None
+                            },
+                        },
+                    });
+                }
+
                 let location = Location {
                     label: Label {
                         text: Some("So this is not in scope".into()),
@@ -3739,13 +4080,7 @@ but no type in scope with that name."
                     },
                     path: path.clone(),
                     src: src.clone(),
-                    extra_labels: vec![ExtraLabel {
-                        src_info: None,
-                        label: Label {
-                            text: Some("This value is discarded".into()),
-                            span: *ignored_location,
-                        },
-                    }],
+                    extra_labels,
                 };
                 Diagnostic {
                     title,
@@ -4713,10 +5048,7 @@ The missing patterns are:\n",
             let text = wrap_format!(
                 "This value is not available as it is defined using externals, \
 and there is no implementation for the {} target.",
-                match current_target {
-                    Target::Erlang => "Erlang",
-                    Target::JavaScript => "JavaScript",
-                }
+                current_target.as_presentable_str()
             );
             let hint = wrap("Did you mean to build for a different target?");
             Diagnostic {
@@ -4741,10 +5073,7 @@ and there is no implementation for the {} target.",
             name,
             target,
         } => {
-            let target = match target {
-                Target::Erlang => "Erlang",
-                Target::JavaScript => "JavaScript",
-            };
+            let target = target.as_presentable_str();
             let text = wrap_format!(
                 "The `{name}` function is public but doesn't have an \
 implementation for the {target} target. All public functions of a package \
@@ -5394,6 +5723,32 @@ and cannot be accessed by other modules."
                 extra_labels: vec![],
             }),
         },
+        TypeError::ListPrependWithoutElements {
+            location,
+            tail_location,
+        } => {
+            let text = wrap(
+                "The list prepend syntax is being used here, but \
+no elements are being prepended. Remove the `[..` and the `]` and use the \
+original list directly.",
+            );
+
+            Diagnostic {
+                title: "Redundant list prepend".to_string(),
+                text,
+                hint: None,
+                level: Level::Error,
+                location: Some(Location {
+                    label: Label {
+                        text: Some("This prepend does nothing".into()),
+                        span: SrcSpan::new(location.start, tail_location.start),
+                    },
+                    path: path.clone(),
+                    src: src.clone(),
+                    extra_labels: vec![],
+                }),
+            }
+        }
     })
 }
 

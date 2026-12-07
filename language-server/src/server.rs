@@ -306,8 +306,11 @@ where
                         let feedback = project.feedback.response(compilation, warnings);
                         (Err(error), feedback)
                     }
-                    Err(e) => {
-                        let feedback = project.feedback.build_with_error(e, compilation, warnings);
+                    Err(error) => {
+                        let feedback =
+                            project
+                                .feedback
+                                .build_with_error(&error, compilation, warnings);
                         (Ok(Json::Null), feedback)
                     }
                 }
@@ -537,7 +540,17 @@ where
         let mut feedback = self.discard_in_memory_cache(path.clone());
         if let Ok(Some(project)) = self.router.project_for_path(path.clone()) {
             feedback.append_feedback(project.feedback.close_file(&path));
+
+            if project.feedback.all_files_closed() {
+                feedback.append_feedback(project.feedback.clear_all_diagnostics());
+                let project_path = project.engine.paths.root().to_owned();
+                self.router.delete_engine_for_path(&project_path);
+                // We no longer consider the project as "changed" since we are
+                // deleting it.
+                let _ = self.changed_projects.remove(&project_path);
+            }
         }
+
         feedback
     }
 }
@@ -563,7 +576,7 @@ fn initialisation_handshake(connection: &lsp_server::Connection) -> Result<Initi
         hover_provider: Some(true.into()),
         completion_provider: Some(lsp::CompletionOptions {
             resolve_provider: None,
-            trigger_characters: Some(vec![".".into()]),
+            trigger_characters: Some(vec![".".into(), "@".into()]),
             all_commit_characters: None,
             work_done_progress_options: lsp::WorkDoneProgressOptions {
                 work_done_progress: None,
